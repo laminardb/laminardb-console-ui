@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AlertCircle, HelpCircle, Network, RefreshCw } from 'lucide-react';
+import { AlertCircle, HelpCircle, Info, Network, RefreshCw } from 'lucide-react';
 import { api } from '../api';
 import type { GraphEdge, GraphNode } from '../api';
+import { describeOperator } from '../operatorNames';
 import { isSensitiveOptionKey, redactSqlSecrets } from '../sqlDisplay';
 
 // Extract the connector name a Source ingests FROM / a Sink emits INTO.
@@ -33,15 +34,24 @@ const parseRelationConfig = (sql?: string | null): { key: string; value: string;
   return pairs;
 };
 
+/** The graph reports materialized views and planner stages as Stream nodes; /api/v1/mvs names the views. */
+function graphNodeKind(node: GraphNode, viewNames: ReadonlySet<string>): string {
+  if (describeOperator(node.name).role === 'stage') return 'Internal stage';
+  return viewNames.has(node.name) ? 'Materialized view' : node.node_type;
+}
+
 export default function LineageTab() {
   const [graphData, setGraphData] = useState<{ nodes: GraphNode[]; edges: GraphEdge[] } | null>(null);
   const [graphLoading, setGraphLoading] = useState(false);
   const [selectedGraphNode, setSelectedGraphNode] = useState<GraphNode | null>(null);
   const [graphError, setGraphError] = useState('');
+  // The graph reports a materialized view as a Stream node; /api/v1/mvs names them.
+  const [viewNames, setViewNames] = useState<ReadonlySet<string>>(new Set());
 
   const fetchLineageGraph = useCallback(async () => {
     setGraphLoading(true);
     setGraphError('');
+    void api.listMvs().then((views) => setViewNames(new Set(views.map((view) => view.name))), () => undefined);
     try {
       const graph = await api.getLineageGraph();
       setGraphData(graph);
@@ -73,7 +83,9 @@ export default function LineageTab() {
 
     const getNodeDetails = (node: GraphNode) => {
       if (node.node_type === 'Stream') {
-        return 'STREAM';
+        const identity = describeOperator(node.name);
+        if (identity.role === 'stage') return `INTERNAL STAGE ${identity.stageIndex} • ${identity.owner}`;
+        return graphNodeKind(node, viewNames).toUpperCase();
       }
       if (!node.sql) return (node.node_type as string).toUpperCase();
 
@@ -248,6 +260,9 @@ export default function LineageTab() {
     );
   };
 
+  const selectedIdentity = selectedGraphNode ? describeOperator(selectedGraphNode.name) : null;
+  const selectedKind = selectedGraphNode ? graphNodeKind(selectedGraphNode, viewNames) : undefined;
+
   return (
     <section className="lineage-layout tab-page" aria-labelledby="lineage-title">
       {/* Visual DAG panel */}
@@ -277,7 +292,7 @@ export default function LineageTab() {
           )}
           {!graphLoading && graphData && graphData.nodes.length > 0 && (
             <div style={{ position: 'absolute', top: 12, right: 12, display: 'flex', gap: 14, padding: '6px 12px', background: 'rgba(255, 255, 255, 0.85)', border: '1px solid var(--border-translucent)', borderRadius: 8, fontSize: 11, fontWeight: 600, backdropFilter: 'blur(4px)' }}>
-              {([['Source', '#059669'], ['Stream', '#2563eb'], ['Sink', '#d97706']] as const).map(([lbl, c]) => (
+              {([['Source', '#059669'], ['Stream / view', '#2563eb'], ['Sink', '#d97706']] as const).map(([lbl, c]) => (
                 <span key={lbl} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: 'hsl(var(--text-secondary))' }}>
                   <span style={{ width: 8, height: 8, borderRadius: '50%', background: c }} />
                   {lbl}
@@ -295,7 +310,7 @@ export default function LineageTab() {
             <div style={{ borderBottom: '1px solid var(--border-translucent)', paddingBottom: 8, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                 <span className={`badge ${selectedGraphNode.node_type === 'Source' ? 'badge-emerald' : selectedGraphNode.node_type === 'Sink' ? 'badge-amber' : 'badge-blue'}`} style={{ textTransform: 'uppercase' }}>
-                  {selectedGraphNode.node_type}
+                  {selectedKind}
                 </span>
                 <h3 style={{ fontSize: 16, fontWeight: 700, margin: 0, fontFamily: 'var(--font-sans)' }}>
                   {selectedGraphNode.name || `(unnamed ${selectedGraphNode.node_type.toLowerCase()})`}
@@ -303,6 +318,15 @@ export default function LineageTab() {
               </div>
               <span style={{ fontSize: 11, color: 'hsl(var(--text-muted))' }}>Node details</span>
             </div>
+
+            {selectedIdentity?.role === 'stage' && (
+              <div className="notice notice-info" role="note">
+                <Info size={15} aria-hidden="true" />
+                <span>
+                  An internal stage the planner split out of <code>{selectedIdentity.owner}</code>’s query. Its state belongs to that object; it is not a catalog stream and cannot be dropped, migrated or subscribed to on its own.
+                </span>
+              </div>
+            )}
 
             {/* Connector & configuration details (for Sources & Sinks) */}
             {(selectedGraphNode.node_type === 'Source' || selectedGraphNode.node_type === 'Sink') && (() => {

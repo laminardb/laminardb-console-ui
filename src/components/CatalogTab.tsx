@@ -3,7 +3,7 @@ import {
   Activity, AlertCircle, ArrowRight, Cpu, Database, Info, Layers, PlusCircle, Radio,
   RefreshCw, Table2, Trash2, X, Zap
 } from 'lucide-react';
-import { ApiError, api } from '../api';
+import { ApiError, api, streamsExcludingViews } from '../api';
 import type {
   ConnectorInfo, ConnectorsResponse, MaterializedViewInfo, ProcessFunctionInfo, SinkInfo, SourceInfo,
   SqlResponse, StreamInfo,
@@ -11,7 +11,8 @@ import type {
 import {
   buildRelationSql, connectorNotes, describeSchemaCapabilities, describeSchemaPreparation,
   editableConfigKeys, EMIT_OPTIONS, isNativeProtocol, isRuntimeOwnedOption, PERIODIC_EMIT_VALUE,
-  SINK_FORMATS, sourceColumnPolicy, sourceFormatOptions, validateKeyColumns, validateRelationName,
+  sinkFormatOptions, sourceColumnPolicy, sourceFormatOptions, validateKeyColumns, validateRelationName,
+  validateViewFreshness, validateViewRetention,
 } from '../catalogMeta';
 import ConfirmDialog from './ConfirmDialog';
 import { TopologyOperationCard } from './TopologyOperation';
@@ -73,6 +74,7 @@ export default function CatalogTab() {
   const [sinks, setSinks] = useState<SinkInfo[]>([]);
   const [streams, setStreams] = useState<StreamInfo[]>([]);
   const [mvs, setMvs] = useState<MaterializedViewInfo[]>([]);
+  const streamsOnly = streamsExcludingViews(streams, mvs);
   const [tables, setTables] = useState<TableRow[]>([]);
   const [connectors, setConnectors] = useState<ConnectorsResponse | null>(null);
   const [processFunctions, setProcessFunctions] = useState<ProcessFunctionInfo[]>([]);
@@ -235,7 +237,7 @@ export default function CatalogTab() {
               active: selectedItem?.type === 'source' && selectedItem.name === s.name,
               onClick: () => setSelectedItem({ type: 'source', name: s.name, watermarkColumn: s.watermark_column }),
             })))}
-            {sidebarSection('Streams', <Zap size={10} />, streams.map((s) => ({
+            {sidebarSection('Streams', <Zap size={10} />, streamsOnly.map((s) => ({
               name: s.name,
               active: selectedItem?.type === 'stream' && selectedItem.name === s.name,
               onClick: () => setSelectedItem({ type: 'stream', name: s.name, sql: s.sql }),
@@ -530,7 +532,7 @@ export default function CatalogTab() {
         <RelationWizard
           connectors={connectors}
           sources={sources}
-          streams={streams}
+          streams={streamsOnly}
           mvs={mvs}
           pipelineState={pipelineState}
           clusterMode={clusterMode}
@@ -547,10 +549,10 @@ export default function CatalogTab() {
         description={pendingDrop ? (
           <>
             This permanently removes <code>{pendingDrop.name}</code>. The server will refuse if downstream dependants exist.{' '}
-            {clusterMode && ['source', 'sink', 'stream'].includes(pendingDrop.type)
-              ? <>In a running cluster the DROP becomes an asynchronous topology migration; drop dependants first, because migrations reject <code>CASCADE</code>.</>
+            {clusterMode && ['source', 'sink', 'stream', 'mv'].includes(pendingDrop.type)
+              ? <>In a running cluster the DROP becomes an asynchronous topology migration; drop dependants first, because migrations reject <code>CASCADE</code>.{pendingDrop.type === 'mv' ? ' A view dropped by a migration can be created again only in a later migration.' : ''}</>
               : clusterMode
-                ? <>A running cluster cannot migrate {pendingDrop.type === 'mv' ? 'materialized views' : 'tables'} ([LDB-6066]); suspend the pipeline before dropping it.</>
+                ? <>A running cluster cannot migrate tables ([LDB-6066]); suspend the pipeline before dropping one.</>
                 : <>Use explicit <code>CASCADE</code> in the worksheet only after reviewing them.</>}
           </>
         ) : null}
@@ -605,6 +607,8 @@ function RelationWizard({ connectors, sources, streams, mvs, pipelineState, clus
   const [emitEveryAmount, setEmitEveryAmount] = useState('10');
   const [emitEveryUnit, setEmitEveryUnit] = useState('SECOND');
   const [retainHistory, setRetainHistory] = useState('');
+  const [viewRetention, setViewRetention] = useState('');
+  const [viewFreshness, setViewFreshness] = useState('');
   const [generatedSql, setGeneratedSql] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -710,6 +714,10 @@ function RelationWizard({ connectors, sources, streams, mvs, pipelineState, clus
     }
     if (relationType === 'sink' && !sinkInput) return 'Select the upstream input relation.';
     if ((relationType === 'stream' || relationType === 'mv') && !selectSql.trim()) return 'Provide the SELECT query.';
+    if (relationType === 'mv') {
+      const viewOptionError = validateViewRetention(viewRetention) ?? validateViewFreshness(viewFreshness);
+      if (viewOptionError) return viewOptionError;
+    }
     if (emitClause === PERIODIC_EMIT_VALUE && (!/^\d+$/.test(emitEveryAmount) || BigInt(emitEveryAmount) === 0n)) {
       return 'EMIT EVERY requires a positive whole-number interval.';
     }
@@ -741,6 +749,8 @@ function RelationWizard({ connectors, sources, streams, mvs, pipelineState, clus
       emitEveryAmount,
       emitEveryUnit,
       retainHistory,
+      viewRetention,
+      viewFreshness,
     }));
   };
 
@@ -876,9 +886,7 @@ function RelationWizard({ connectors, sources, streams, mvs, pipelineState, clus
             <AlertCircle size={14} style={{ color: 'hsl(var(--status-warning))', marginTop: 1, flexShrink: 0 }} />
             <span>
               {clusterMode && pipelineState === 'Running'
-                ? relationType === 'mv'
-                  ? <>The cluster is <strong>Running</strong>. Materialized views are not migratable in a running cluster ([LDB-6066]); stop the pipeline first.</>
-                  : <>The cluster is <strong>Running</strong>. This DDL is admitted as an asynchronous topology migration: processing pauses at a checkpoint cut and the relation appears once the migration is Active. Combine dependent changes atomically on the Topology tab.</>
+                ? <>The cluster is <strong>Running</strong>. This DDL is admitted as an asynchronous topology migration: processing pauses at a checkpoint cut and the relation appears once the migration is Active. Combine dependent changes atomically on the Topology tab.{relationType === 'mv' ? ' A new view over an existing aggregate or view starts from its rows at the cut; over a source it sees only later input.' : ''}</>
                 : <>The pipeline is <strong>{pipelineState}</strong>. Connector-backed DDL is offline-only. Stream and materialized-view DDL has a limited live path only for an uncheckpointed standalone runtime with compatible topology ([LDB-6043]). Stop the pipeline before changing topology when those conditions are not known.</>}
             </span>
           </div>
@@ -969,7 +977,7 @@ function RelationWizard({ connectors, sources, streams, mvs, pipelineState, clus
                     Format <span style={{ fontWeight: 400, color: 'hsl(var(--text-muted))' }}>(optional)</span>
                   </label>
                   <select id="relation-format" className="input-field" value={nativeProtocol ? '' : format} onChange={(e) => setFormat(e.target.value)} disabled={nativeProtocol}>
-                    {(relationType === 'source' ? sourceFormatOptions(capabilities) : SINK_FORMATS).map((f) => (
+                    {(relationType === 'source' ? sourceFormatOptions(capabilities, connector) : sinkFormatOptions(connector)).map((f) => (
                       <option key={f} value={f}>{f || 'No FORMAT clause'}</option>
                     ))}
                   </select>
@@ -1057,7 +1065,7 @@ function RelationWizard({ connectors, sources, streams, mvs, pipelineState, clus
                     onChange={(e) => setSelectSql(e.target.value)}
                   />
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: relationType === 'stream' ? '1fr 1fr' : '1fr', gap: 12 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                   <div>
                     <label htmlFor="emit-strategy" style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: 'hsl(var(--text-secondary))', marginBottom: 6 }}>Emit Strategy</label>
                     <select id="emit-strategy" className="input-field" value={emitClause} onChange={(e) => setEmitClause(e.target.value)}>
@@ -1091,7 +1099,29 @@ function RelationWizard({ connectors, sources, streams, mvs, pipelineState, clus
                       </span>
                     </div>
                   )}
+                  {relationType === 'mv' && (
+                    <div>
+                      <label htmlFor="view-freshness" style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: 'hsl(var(--text-secondary))', marginBottom: 6 }}>
+                        Freshness <span style={{ fontWeight: 400, color: 'hsl(var(--text-muted))' }}>(optional, e.g. 10 seconds)</span>
+                      </label>
+                      <input id="view-freshness" type="text" className="input-field" placeholder="10 seconds" value={viewFreshness} onChange={(e) => setViewFreshness(e.target.value)} aria-describedby="view-freshness-help" autoComplete="off" />
+                      <span id="view-freshness-help" className="field-help">
+                        The most a committed read may lag. Needs periodic checkpoints no slower than this interval; breaches are counted, not refused.
+                      </span>
+                    </div>
+                  )}
                 </div>
+                {relationType === 'mv' && (
+                  <div>
+                    <label htmlFor="view-retention" style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: 'hsl(var(--text-secondary))', marginBottom: 6 }}>
+                      Retention <span style={{ fontWeight: 400, color: 'hsl(var(--text-muted))' }}>(append-only views; e.g. 6 hours, 10000 rows, unbounded)</span>
+                    </label>
+                    <input id="view-retention" type="text" className="input-field" placeholder="1 hour" value={viewRetention} onChange={(e) => setViewRetention(e.target.value)} aria-describedby="view-retention-help" autoComplete="off" />
+                    <span id="view-retention-help" className="field-help">
+                      An append-only view (projection, filter, closed windows, interval join) keeps 1 hour by event time unless it declares otherwise; one without an event-time column must declare a row count. Aggregate and other changelog views reject retention.
+                    </span>
+                  </div>
+                )}
               </>
             )}
 

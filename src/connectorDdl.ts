@@ -100,11 +100,14 @@ export function parseConnectorDdl(sql: string, kind: 'source' | 'sink'): Connect
 export const MODE_KEYS = [
   'output.mode', 'snapshot.mode', 'read.mode', 'write.mode', 'envelope', 'starting.version',
   'changelog.mode', 'full.document.mode', 'startup.mode',
+  // These decide cluster admission at 0.45: NATS replay, files/generator and Iceberg splits.
+  'consumer.mode', 'splits', 'read.splits',
 ] as const;
 
 /** Keys that identify the external object, shown alongside the relation. */
 export const TARGET_KEYS = [
   'topic', 'table', 'table.name', 'table.path', 'collection', 'database', 'namespace', 'subject',
+  'stream', 'path', 'queue', 'exchange', 'queue.manager', 'target.comp.id',
 ] as const;
 
 export const CDC_CONNECTORS = new Set(['postgres-cdc', 'mongodb-cdc']);

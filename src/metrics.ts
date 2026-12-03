@@ -390,8 +390,24 @@ export const M = {
   // Materialized views
   mvUpdates: 'laminardb_mv_updates_total',
   mvBytesStored: 'laminardb_mv_bytes_stored',
+  // Ad-hoc view reads by read level (0.45; labels noted per family)
+  mvReads: 'laminardb_mv_reads_total', // level
+  mvCommittedStalenessMs: 'laminardb_mv_committed_staleness_ms',
+  mvCommittedReadAge: 'laminardb_mv_committed_read_age_seconds',
+  mvRecentReadWait: 'laminardb_mv_recent_read_wait_seconds',
+  mvRecencyProbeFailures: 'laminardb_mv_recency_probe_failures_total', // source
+  mvFreshnessBreaches: 'laminardb_mv_freshness_breaches_total', // view
+  mvRowsBelowHorizon: 'laminardb_mv_rows_below_horizon_total',
   // Operator-reported managed state (labels: operator, phase)
   managedStateAccountedBytes: 'laminardb_managed_state_accounted_bytes',
+  // Accounted managed state over pipeline_max_managed_state_bytes; 1 halts the pipeline.
+  managedStateBudgetRatio: 'laminardb_managed_state_budget_ratio',
+  memoryBudgetBytes: 'laminardb_memory_budget_bytes', // area
+  // This node's vnode state spread per keyed operator (label: operator)
+  vnodeStateBytesMax: 'laminardb_vnode_state_bytes_max',
+  vnodeStateBytesMean: 'laminardb_vnode_state_bytes_mean',
+  vnodeGroupsMax: 'laminardb_vnode_groups_max',
+  vnodeHottest: 'laminardb_vnode_hottest',
   // Watermarks & buffering
   pipelineWatermark: 'laminardb_pipeline_watermark',
   sourceWatermarkMs: 'laminardb_source_watermark_ms',
@@ -409,6 +425,7 @@ export const M = {
   checkpointStall: 'laminardb_checkpoint_pipeline_stall_duration_seconds',
   checkpointBarrierLocal: 'laminardb_checkpoint_barrier_local_duration_seconds',
   checkpointAlignedResumeWait: 'laminardb_checkpoint_aligned_resume_wait_seconds',
+  checkpointShuffleFlushWaves: 'laminardb_checkpoint_shuffle_flush_waves',
   sinkPrecommitDuration: 'laminardb_sink_precommit_duration_seconds',
   // Sink write path
   sinkWriteFailures: 'laminardb_sink_write_failures_total',
@@ -433,6 +450,11 @@ export const M = {
   coordinatedRecoveries: 'laminardb_coordinated_recoveries_total',
   coordinatedRecoveryFailures: 'laminardb_coordinated_recovery_failures_total',
   shuffleDeliveryLossIncidents: 'laminardb_shuffle_delivery_loss_incidents_total',
+  // Cluster shuffle flow (labels: peer, or direction for the budget)
+  shuffleSentBytes: 'laminardb_shuffle_sent_bytes_total',
+  shuffleSentRows: 'laminardb_shuffle_sent_rows_total',
+  shuffleSendWaitSeconds: 'laminardb_shuffle_send_wait_seconds_total',
+  shuffleBudgetUsedBytes: 'laminardb_shuffle_budget_used_bytes',
   // Checkpoint-committed cluster subscriptions (no variable identity labels)
   clusterSubscriptionActiveReaders: 'laminardb_cluster_subscription_active_readers',
   clusterSubscriptionOpenTotal: 'laminardb_cluster_subscription_open_total',
@@ -459,6 +481,9 @@ export const M = {
   // Ownership and bounded source admission (0.32)
   placementOwnedVnodes: 'laminardb_placement_owned_vnodes',
   sourceQueueReservedBytes: 'laminardb_source_queue_reserved_bytes',
+  sourceQueueMessages: 'laminardb_source_queue_messages',
+  sourceQueueWaitSeconds: 'laminardb_source_queue_wait_seconds_total', // source
+  intakePausedSeconds: 'laminardb_intake_paused_seconds_total', // reason
   // Control-plane schema resolution. Registered with its own `laminar_` prefix
   // inside the `laminardb` registry, so the scraped name is double-prefixed.
   schemaResolutionSeconds: 'laminardb_laminar_schema_resolution_seconds',
@@ -544,6 +569,35 @@ export const M = {
   icebergSinkPendingArtifacts: 'laminardb_iceberg_sink_pending_artifact_paths',
   icebergSinkArtifactCleanupFailures: 'laminardb_iceberg_sink_artifact_cleanup_failures_total',
   icebergSinkCredentialRefreshFailures: 'laminardb_iceberg_sink_credential_refresh_failures_total',
+  // RabbitMQ, IBM MQ, FIX and FpML: one series per instance, labelled `source` or `sink`
+  rabbitmqSourceMessages: 'laminardb_rabbitmq_source_messages_total',
+  rabbitmqSourceRedelivered: 'laminardb_rabbitmq_source_redelivered_total',
+  rabbitmqSourceRejected: 'laminardb_rabbitmq_source_rejected_total',
+  rabbitmqSourceUnacked: 'laminardb_rabbitmq_source_unacked',
+  rabbitmqSinkPublished: 'laminardb_rabbitmq_sink_published_total',
+  rabbitmqSinkNacked: 'laminardb_rabbitmq_sink_nacked_total',
+  rabbitmqSinkReturned: 'laminardb_rabbitmq_sink_returned_total',
+  rabbitmqSinkAmbiguous: 'laminardb_rabbitmq_sink_ambiguous_total',
+  rabbitmqSinkPendingConfirms: 'laminardb_rabbitmq_sink_pending_confirms',
+  ibmmqSourceMessages: 'laminardb_ibmmq_source_messages_total',
+  ibmmqSourceRedelivered: 'laminardb_ibmmq_source_redelivered_total',
+  ibmmqSourceBackoutMoves: 'laminardb_ibmmq_source_backout_moves_total',
+  ibmmqSourceUncommitted: 'laminardb_ibmmq_source_uncommitted',
+  ibmmqSinkPut: 'laminardb_ibmmq_sink_put_total',
+  ibmmqSinkBackouts: 'laminardb_ibmmq_sink_backouts_total',
+  ibmmqSinkAmbiguous: 'laminardb_ibmmq_sink_ambiguous_total',
+  fixSourceLoggedOn: 'laminardb_fix_source_logged_on',
+  fixSourceFeedIncomplete: 'laminardb_fix_source_feed_incomplete',
+  fixSourceJournalPaused: 'laminardb_fix_source_journal_paused',
+  fixSourceMessagesCaptured: 'laminardb_fix_source_messages_captured_total',
+  fixSourceCheckpointLagRecords: 'laminardb_fix_source_checkpoint_lag_records',
+  fixSourceJournalRetainedBytes: 'laminardb_fix_source_journal_retained_bytes',
+  fixSourceDuplicateConflicts: 'laminardb_fix_source_duplicate_conflicts_total',
+  fixSourceProjectionErrors: 'laminardb_fix_source_projection_errors_total',
+  fpmlDocumentsAccepted: 'laminardb_fpml_documents_accepted_total',
+  fpmlDocumentsRejected: 'laminardb_fpml_documents_rejected_total', // stage
+  fpmlRows: 'laminardb_fpml_rows_total',
+  fpmlDecodeSeconds: 'laminardb_fpml_decode_seconds',
   // Process (Linux-only prometheus process collector)
   processCpuSeconds: 'laminardb_process_cpu_seconds_total',
   processResidentMemory: 'laminardb_process_resident_memory_bytes',
@@ -552,27 +606,32 @@ export const M = {
 // ---------------------------------------------------------------------------
 // Subsystem grouping for the metrics browser (first match wins)
 
-const SUBSYSTEM_RULES: { test: RegExp; group: string }[] = [
+const SUBSYSTEM_RULES: { test: RegExp; group: string; isConnector?: true }[] = [
   { test: /^laminardb_checkpoint|^laminardb_sink_precommit/, group: 'Checkpointing' },
   { test: /^laminardb_checkpoints_/, group: 'Checkpointing' },
-  { test: /^laminardb_managed_state_/, group: 'Managed state' },
+  { test: /^laminardb_(managed_state_|memory_budget_)/, group: 'Managed state & budgets' },
+  { test: /^laminardb_vnode_/, group: 'Vnode load' },
   { test: /^laminardb_mv_/, group: 'Materialized views' },
   { test: /^laminardb_cluster_subscription_/, group: 'Cluster subscriptions' },
-  { test: /^laminardb_(placement_|coordinated_recover|shuffle_|pipeline_faults|pipeline_restarts|pipeline_cycle_errors)/, group: 'Cluster & recovery' },
+  { test: /^laminardb_(placement_|coordinated_recover|shuffle_|aggregate_shuffle_|pipeline_faults|pipeline_restarts|pipeline_cycle_errors)/, group: 'Cluster & recovery' },
   { test: /^laminardb_(pipeline_watermark|source_watermark|source_idle|stream_watermark|input_buf|shed_records|window_late|events_null_timestamp)/, group: 'Watermarks & buffering' },
-  { test: /^laminardb_source_queue_/, group: 'Source admission' },
+  { test: /^laminardb_(source_queue_|intake_paused_)/, group: 'Source admission' },
   { test: /^laminardb_laminar_schema_resolution_/, group: 'Schema resolution' },
   { test: /^laminardb_temporal_filter_/, group: 'Temporal filters' },
   { test: /^laminardb_lookup_/, group: 'Lookup joins' },
   { test: /^laminardb_sink_/, group: 'Sink write path' },
-  { test: /^laminardb_kafka_/, group: 'Kafka connector' },
-  { test: /^laminardb_nats_/, group: 'NATS connector' },
-  { test: /^laminardb_postgres_cdc_/, group: 'Postgres CDC' },
-  { test: /^laminardb_postgres_sink_/, group: 'Postgres sink' },
-  { test: /^laminardb_mongodb_/, group: 'MongoDB connector' },
-  { test: /^laminardb_iceberg_/, group: 'Iceberg connector' },
-  { test: /^laminardb_(lakehouse_|delta_)/, group: 'Lakehouse sinks' },
-  { test: /^laminardb_websocket_(source|sink)_/, group: 'WebSocket connector' },
+  { test: /^laminardb_kafka_/, group: 'Kafka connector', isConnector: true },
+  { test: /^laminardb_nats_/, group: 'NATS connector', isConnector: true },
+  { test: /^laminardb_postgres_cdc_/, group: 'Postgres CDC', isConnector: true },
+  { test: /^laminardb_postgres_sink_/, group: 'Postgres sink', isConnector: true },
+  { test: /^laminardb_mongodb_/, group: 'MongoDB connector', isConnector: true },
+  { test: /^laminardb_iceberg_/, group: 'Iceberg connector', isConnector: true },
+  { test: /^laminardb_(lakehouse_|delta_)/, group: 'Lakehouse sinks', isConnector: true },
+  { test: /^laminardb_websocket_(source|sink)_/, group: 'WebSocket connector', isConnector: true },
+  { test: /^laminardb_rabbitmq_/, group: 'RabbitMQ connector', isConnector: true },
+  { test: /^laminardb_ibmmq_/, group: 'IBM MQ connector', isConnector: true },
+  { test: /^laminardb_fix_source_/, group: 'FIX connector', isConnector: true },
+  { test: /^laminardb_fpml_/, group: 'FpML decoding', isConnector: true },
   { test: /^laminardb_(events_|cycles_|batches_|queries_|cycle_|operator_process_)/, group: 'Engine' },
   { test: /^laminardb_(uptime|reload|ws_connections)/, group: 'Server' },
   { test: /^laminardb_process_/, group: 'Process' },
@@ -585,6 +644,13 @@ export function subsystemOf(name: string): string {
   return 'Other';
 }
 
+/** Whether any connector-specific family is in the scrape (a connector is instantiated on this node). */
+export function hasConnectorFamily(snap: MetricsSnapshot | null): boolean {
+  if (!snap) return false;
+  const connectorRules = SUBSYSTEM_RULES.filter((rule) => rule.isConnector);
+  return [...snap.families.keys()].some((name) => connectorRules.some((rule) => rule.test.test(name)));
+}
+
 // ---------------------------------------------------------------------------
 // Formatting helpers
 
@@ -595,6 +661,13 @@ export function formatBytes(bytes: number | undefined): string {
   const i = Math.min(units.length - 1, Math.max(0, Math.floor(Math.log2(Math.abs(bytes)) / 10)));
   const v = bytes / 2 ** (10 * i);
   return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${units[i]}`;
+}
+
+/** A wire u64 of Unix milliseconds as local time; `0` means the engine did not record one. */
+export function formatUnixMillis(milliseconds: string): string {
+  if (milliseconds === '0') return 'Not recorded';
+  const date = new Date(Number(milliseconds));
+  return Number.isNaN(date.getTime()) ? milliseconds : date.toLocaleString();
 }
 
 export function formatCompact(n: number | undefined): string {

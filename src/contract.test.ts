@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import contractDocument from '../docs/laminardb-v0.32-console-contract.md?raw';
+import contractDocument from '../docs/laminardb-v0.45-console-contract.md?raw';
 import {
+  COMPATIBLE_ENGINE_VERSIONS,
   CONSOLE_HTTP_ROUTES,
   DIAGNOSTIC_HTTP_ROUTES,
   ENGINE_CONTRACT,
@@ -8,17 +9,18 @@ import {
   UNUSED_CONSOLE_HTTP_ROUTES,
 } from './contract';
 
-const ENGINE_SHA = 'bd8f85e82ac3c23a5c3f4acc3500e20e79e15a56';
+const ENGINE_SHA = '37dec28ffce997b159000a8aaf0a684251cf78a1';
 
 describe(`console contract pin ${ENGINE_SHA}`, () => {
   it('pins the reviewed engine identity and registered route matrix', () => {
     expect(ENGINE_CONTRACT).toEqual({
-      version: '0.32.0',
+      version: '0.45.1',
       commit: ENGINE_SHA,
-      reviewedOn: '2026-10-14',
+      reviewedOn: '2026-12-02',
       branch: 'main',
-      previousReviewMerge: 'e3ad6123',
+      previousReviewCommit: 'bd8f85e8',
     });
+    expect(COMPATIBLE_ENGINE_VERSIONS).toEqual(['0.45.0', '0.45.1']);
     expect(PUBLIC_HTTP_ROUTES).toEqual([
       'GET /health',
       'GET /ready',
@@ -33,17 +35,18 @@ describe(`console contract pin ${ENGINE_SHA}`, () => {
       'GET /api/v1/mvs',
       'GET /api/v1/connectors',
       'POST /api/v1/checkpoint',
+      'POST /api/v1/checkpoint/expedite',
       'POST /api/v1/sql',
       'POST /api/v1/reload',
       'GET /api/v1/graph',
       'GET /api/v1/cluster',
       'GET /api/v1/cluster/nodes',
       'GET /api/v1/cluster/vnodes',
+      'GET /api/v1/cluster/vnodes/load',
       'GET /api/v1/cluster/leader',
       'GET /api/v1/cluster/checkpoints',
       'GET /api/v1/cluster/topology',
       'POST /api/v1/cluster/topology/operations',
-      'POST /api/v1/cluster/topology/adopt',
       'POST /api/v1/cluster/topology/validate',
       'GET /api/v1/cluster/topology/operations/{operation_id}',
       'POST /api/v1/cluster/topology/operations/{operation_id}/prepare',
@@ -52,7 +55,12 @@ describe(`console contract pin ${ENGINE_SHA}`, () => {
       'GET /api/v1/pipeline/status',
       'GET /ws/{name}',
     ]);
+    expect(UNUSED_CONSOLE_HTTP_ROUTES).toEqual([
+      'POST /api/v1/checkpoint/expedite',
+      'POST /api/v1/cluster/topology/operations/{operation_id}/prepare',
+    ]);
     expect(UNUSED_CONSOLE_HTTP_ROUTES.every((route) => CONSOLE_HTTP_ROUTES.includes(route))).toBe(true);
+    expect(CONSOLE_HTTP_ROUTES).not.toContain('POST /api/v1/cluster/topology/adopt');
     expect(DIAGNOSTIC_HTTP_ROUTES).toEqual([
       'GET /api/v1/cluster/local-evidence',
       'GET /api/v1/cluster/local-checkpoint-barrier-timings',
@@ -62,10 +70,10 @@ describe(`console contract pin ${ENGINE_SHA}`, () => {
 
   it('keeps compatibility documentation pinned to the same immutable review', () => {
     expect(contractDocument).toContain(`Engine commit | \`${ENGINE_SHA}\``);
-    expect(contractDocument).toContain('Workspace version | `0.32.0`');
-    expect(contractDocument).toContain('Review date | 2026-10-14');
-    expect(contractDocument).toContain('Previous review merge | `e3ad6123');
+    expect(contractDocument).toContain('Workspace version | `0.45.1`');
+    expect(contractDocument).toContain('Review date | 2026-12-02');
+    expect(contractDocument).toContain('Previous review commit | `bd8f85e8');
     expect(contractDocument).toContain(`/blob/${ENGINE_SHA}/crates/laminar-server/src/http/router.rs`);
-    expect(contractDocument).not.toContain('f905741c3730bdf4733fd3b0501e45ab31518d89/');
+    expect(contractDocument).not.toContain('bd8f85e82ac3c23a5c3f4acc3500e20e79e15a56/');
   });
 });

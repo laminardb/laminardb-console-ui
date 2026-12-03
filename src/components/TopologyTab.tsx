@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle, CheckCircle, GitMerge, History, Info, ListChecks, Network, RefreshCw, Search,
-  ShieldAlert, Upload,
+  ShieldAlert,
 } from 'lucide-react';
-import { ApiError, api, isOperationUuid, newOperationId } from '../api';
+import { ApiError, api, errorText, isOperationUuid, newOperationId } from '../api';
 import type {
-  AssignmentSnapshot, ClusterTopologyStatus, ClusterTopologyValidation, LegacyTopologyBaseline,
+  AssignmentSnapshot, ClusterTopologyStatus, ClusterTopologyValidation,
   NodeInfo, TopologyAdmissionStatus, WireU64,
 } from '../api';
 import { M, fetchMetricsSnapshot, latestSnapshot, value } from '../metrics';
@@ -18,6 +18,7 @@ import type { TrackedOperation } from '../topologyOperations';
 import { Meter, StatTile } from './charts';
 import ConfirmDialog from './ConfirmDialog';
 import { TopologyOperationCard } from './TopologyOperation';
+import VnodeLoadPanel from './VnodeLoadPanel';
 
 type Mode = 'loading' | 'cluster' | 'single' | 'error';
 
@@ -30,7 +31,6 @@ interface PendingRequest {
 
 const CATALOG_LABELS: Record<ClusterTopologyStatus['catalog']['state'], string> = {
   uninitialized: 'Uninitialized',
-  legacy_sealed: 'Legacy (unadopted)',
   versioned: 'Versioned',
 };
 
@@ -44,6 +44,7 @@ const INITIALIZATION_LABELS: Record<string, string> = {
   preserve_exact_cut: 'Keep state and progress at the cut',
   future_only_at_cut: 'Only input after the cut',
   empty_managed_state_at_cut: 'New empty managed state at the cut',
+  seed_from_upstream_at_cut: 'New view seeded from its upstream rows at the cut',
   resolve_source_positions_once: 'Resolve source positions once at the cut',
   retire_at_cut: 'Retire at the cut',
 };
@@ -61,11 +62,6 @@ const REQUIREMENT_LABELS: Record<string, string> = {
 function outcomeUncertain(error: unknown): boolean {
   if (error instanceof ApiError) return error.status === 503 || error.status === 504;
   return error instanceof TypeError;
-}
-
-function errorText(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) return error.code && !error.message.includes(error.code) ? `[${error.code}] ${error.message}` : error.message;
-  return error instanceof Error ? error.message : fallback;
 }
 
 function shortSha(sha: string): string {
@@ -122,7 +118,7 @@ export default function TopologyTab() {
         <div className="tab-heading">
           <div>
             <h1 id="topology-title">Cluster topology</h1>
-            <p>Versioned topology migrations, legacy adoption, and ownership changes.</p>
+            <p>Versioned topology migrations, vnode ownership and state distribution.</p>
           </div>
         </div>
         <div className="glass-card empty-state" style={{ flexDirection: 'column' }}>
@@ -150,7 +146,7 @@ export default function TopologyTab() {
       <div className="tab-heading">
         <div>
           <h1 id="topology-title">Cluster topology</h1>
-          <p>Atomic, checkpoint-cut migrations of sources, streams and sinks in a running cluster. Activation evidence below is reported by the node this console is connected to.</p>
+          <p>Atomic, checkpoint-cut migrations of sources, streams, materialized views and sinks in a running cluster. Activation evidence below is reported by the node this console is connected to.</p>
         </div>
         <button className="btn btn-secondary" type="button" onClick={() => void refresh()} disabled={refreshing}>
           <RefreshCw size={14} className={refreshing ? 'animate-spin' : ''} aria-hidden="true" />
@@ -182,11 +178,8 @@ export default function TopologyTab() {
             sub={status.catalog.state === 'versioned'
               ? status.catalog.committed
                 ? `Last change ${shortSha(status.catalog.committed.operation_id)}`
-                : 'Adopted baseline (topology 1)'
-              : status.catalog.state === 'legacy_sealed'
-                ? 'Adoption required before runtime DDL'
-                : 'No catalog inventory sealed yet'}
-            tone={status.catalog.state === 'legacy_sealed' ? 'warning' : 'default'}
+                : 'Sealed baseline (topology 1)'
+              : 'No catalog inventory sealed yet'}
             icon={<GitMerge size={16} style={{ color: 'hsl(var(--primary))' }} aria-hidden="true" />}
           />
           <StatTile
@@ -222,14 +215,10 @@ export default function TopologyTab() {
         </div>
       )}
 
-      {status?.catalog.state === 'legacy_sealed' && (
-        <AdoptionPanel status={status} onAdopted={() => void refresh()} />
-      )}
-
       {status?.catalog.state === 'uninitialized' && (
         <div className="notice notice-info" role="note">
           <Info size={16} aria-hidden="true" />
-          <span>No catalog inventory has been sealed yet. Topology versions start once the initial catalog is sealed (and, for clusters created before 0.32, explicitly adopted).</span>
+          <span>No catalog inventory has been sealed yet. The leader seals the complete startup catalog directly as topology 1; runtime DDL and migrations are refused until it is sealed. A catalog sealed by a release before versioned topology cannot be adopted any more and must be recreated.</span>
         </div>
       )}
 
@@ -263,115 +252,8 @@ export default function TopologyTab() {
           <li>Upgrade every node before rescaling a migrated deployment: older binaries reject a changed owner map after a migration.</li>
         </ul>
       </div>
-    </div>
-  );
-}
 
-// ---------------------------------------------------------------------------
-
-function AdoptionPanel({ status, onAdopted }: { status: ClusterTopologyStatus; onAdopted: () => void }) {
-  const manifest = status.catalog.state === 'legacy_sealed' ? status.catalog.manifest : null;
-  const [deploymentId, setDeploymentId] = useState('');
-  const [upgradeComplete, setUpgradeComplete] = useState(false);
-  const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [baseline, setBaseline] = useState<LegacyTopologyBaseline | null>(null);
-  // Reuse one identity for every retry of the same adoption inputs.
-  const pending = useRef<{ operationId: string; fingerprint: string } | null>(null);
-
-  if (!manifest) return null;
-  const normalizedDeployment = deploymentId.trim().toLowerCase();
-  const deploymentValid = isOperationUuid(normalizedDeployment);
-
-  const adopt = async () => {
-    setConfirming(false);
-    setBusy(true);
-    setError('');
-    const fingerprint = JSON.stringify([normalizedDeployment, manifest.sha256]);
-    if (!pending.current || pending.current.fingerprint !== fingerprint) {
-      pending.current = { operationId: newOperationId(), fingerprint };
-    }
-    try {
-      const result = await api.adoptClusterTopology({
-        operation_id: pending.current.operationId,
-        expected_manifest: manifest,
-        expected_deployment_id: normalizedDeployment,
-        coordinated_upgrade_complete: upgradeComplete,
-      });
-      pending.current = null;
-      setBaseline(result);
-      onAdopted();
-    } catch (cause) {
-      if (!outcomeUncertain(cause)) pending.current = null;
-      setError(`${errorText(cause, 'Adoption failed.')}${outcomeUncertain(cause) ? ' The outcome is uncertain; retrying reuses the same operation identity.' : ''}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="glass-card section-stack">
-      <div className="card-header">
-        <div>
-          <h2 style={{ fontSize: 15, margin: 0 }}>Adopt the legacy catalog</h2>
-          <p className="protocol-note">This catalog was sealed before versioned topology existed. Adoption turns the exact existing inventory into topology 1 without rewriting it. Runtime DDL and migrations are refused until it is adopted.</p>
-        </div>
-        <Upload size={16} aria-hidden="true" style={{ color: 'hsl(var(--text-muted))' }} />
-      </div>
-      <dl className="kv-grid">
-        <dt>Sealed manifest</dt>
-        <dd><code title={manifest.sha256}>{shortSha(manifest.sha256)}</code> · {manifest.entry_count} entries · {manifest.encoded_len} bytes · format v{manifest.version}</dd>
-      </dl>
-      <div className="field-group">
-        <label htmlFor="adopt-deployment-id">Deployment ID</label>
-        <input
-          id="adopt-deployment-id"
-          className="input-field"
-          value={deploymentId}
-          onChange={(event) => setDeploymentId(event.target.value)}
-          placeholder="Checkpoint-store deployment UUID"
-          autoComplete="off"
-          spellCheck={false}
-          aria-describedby="adopt-deployment-help"
-          aria-invalid={deploymentId.trim() !== '' && !deploymentValid}
-        />
-        <span id="adopt-deployment-help" className="field-help">
-          No HTTP route exposes the deployment UUID before adoption; read it from the checkpoint store’s deployment record. It must be the canonical lowercase UUID.
-        </span>
-      </div>
-      <label className="checkbox-row">
-        <input type="checkbox" checked={upgradeComplete} onChange={(event) => setUpgradeComplete(event.target.checked)} />
-        <span>Every node in the cluster already runs the 0.32 binary (coordinated upgrade complete).</span>
-      </label>
-      {error && (
-        <div className="notice notice-error" role="alert">
-          <AlertCircle size={15} aria-hidden="true" />
-          <span>{error}</span>
-        </div>
-      )}
-      {baseline && (
-        <div className="notice notice-success" role="status">
-          <CheckCircle size={15} aria-hidden="true" />
-          <span>Adopted as topology v{baseline.topology_version} (operation <code>{baseline.operation_id}</code>, authority sequence {baseline.authority_sequence}).</span>
-        </div>
-      )}
-      <div>
-        <button className="btn btn-primary" type="button" disabled={!deploymentValid || !upgradeComplete || busy} onClick={() => setConfirming(true)}>
-          {busy ? <RefreshCw size={14} className="animate-spin" aria-hidden="true" /> : <Upload size={14} aria-hidden="true" />}
-          <span>{busy ? 'Adopting…' : 'Adopt as topology 1'}</span>
-        </button>
-      </div>
-      <ConfirmDialog
-        open={confirming}
-        title="Adopt the legacy catalog?"
-        description={<>This durably records the sealed manifest <code>{shortSha(manifest.sha256)}</code> as topology 1 for deployment <code>{normalizedDeployment}</code>. It cannot be undone. Do this only after every node runs the new binary.</>}
-        confirmLabel="Adopt catalog"
-        danger
-        busy={busy}
-        onCancel={() => setConfirming(false)}
-        onConfirm={() => void adopt()}
-      />
+      {mode === 'cluster' && <VnodeLoadPanel nodes={nodes} />}
     </div>
   );
 }
@@ -452,7 +334,7 @@ function MigrationComposer({ parent, journalFull, onSubmitted }: { parent: WireU
         <div>
           <h2 style={{ fontSize: 15, margin: 0 }}>Change topology</h2>
           <p className="protocol-note">
-            One atomic request may CREATE, CREATE OR REPLACE or DROP sources, streams and sinks (1–64 statements, no CASCADE). Compatible replacements keep their state; reset an incompatible object with an ordered DROP then CREATE, dependants first. New or reset state processes only input after the cut. Materialized views and tables are not migratable.
+            One atomic request may CREATE, CREATE OR REPLACE or DROP sources, streams and sinks, and CREATE or DROP materialized views (1–64 statements, no CASCADE). Compatible replacements keep their state; reset an incompatible object with an ordered DROP then CREATE, dependants first. New or reset state processes only input after the cut, except a new view over a preserved aggregate or view, which starts from that changelog’s rows at the cut. A view cannot be replaced, or dropped and recreated, in one migration. Tables are not migratable.
           </p>
         </div>
         <GitMerge size={16} aria-hidden="true" style={{ color: 'hsl(var(--text-muted))' }} />
