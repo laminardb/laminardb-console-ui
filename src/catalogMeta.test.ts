@@ -134,7 +134,7 @@ FROM "postgres-cdc" (
     expect(sourceColumnPolicy('files', files, 'PARQUET')).toBe('optional');
     expect(sourceColumnPolicy('files', files, 'CSV')).toBe('sampling');
     expect(sourceColumnPolicy('custom', null)).toBe('unknown');
-    expect(sourceFormatOptions(files)).toEqual(['', 'JSON', 'CSV', 'RAW', 'DEBEZIUM', 'AVRO', 'PARQUET', 'ARROW_IPC', 'ARROW', 'TEXT', 'TXT']);
+    expect(sourceFormatOptions(files, 'files')).toEqual(['', 'JSON', 'CSV', 'RAW', 'DEBEZIUM', 'AVRO', 'PARQUET', 'ARROW_IPC', 'ARROW', 'TEXT', 'TXT']);
     // RabbitMQ/IBM MQ sources: SchemaCapabilities::declared(false) plus raw/bytes (and fpml with that feature).
     const rabbitmq = { ...NATIVE, discovery: 'explicit' as const, built_in_formats: ['raw', 'bytes', 'fpml'] };
     expect(sourceFormatOptions(rabbitmq, 'rabbitmq')).toEqual(['', 'JSON', 'CSV', 'RAW', 'BYTES', 'FPML']);

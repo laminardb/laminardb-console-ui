@@ -9,7 +9,7 @@ import type {
   NodeInfo,
 } from '../api';
 import {
-  M, fetchMetricsSnapshot, formatBytes, formatCompact, formatRate, formatSeconds,
+  M, fetchMetricsSnapshot, formatBytes, formatCompact, formatRate, formatSeconds, formatUnixMillis,
   histogramMean, latestSnapshot, previousSnapshot, rate, rateSeries, value,
 } from '../metrics';
 import type { MetricsSnapshot } from '../metrics';
@@ -909,7 +909,7 @@ export default function OverviewTab() {
                       <td>{cp.sinks || 'None'}</td>
                       <td>{cp.completed_this_runtime}</td>
                       <td style={{ color: 'hsl(var(--text-muted))' }}>
-                        {cp.timestamp_ms !== '0' ? new Date(Number(cp.timestamp_ms)).toLocaleString() : 'Not recorded'}
+                        {formatUnixMillis(cp.timestamp_ms)}
                       </td>
                     </tr>
                   ))

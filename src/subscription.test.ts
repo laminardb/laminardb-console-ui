@@ -138,7 +138,7 @@ describe(`LaminarDB WebSocket fixtures at ${ENGINE_SHA}`, () => {
 
     const fold = new ViewRowFold(100);
     frames.forEach((frame) => fold.apply(frame.data));
-    expect(fold.entries().map((row) => [row.value, row.weight])).toEqual([
+    expect(fold.tail(100).map((row) => [row.value, row.weight])).toEqual([
       [{ bucket: '0', n: '1028' }, 1n],
       [{ bucket: '1', n: '1028' }, 1n],
       [{ bucket: '2', n: '1028' }, 1n],
@@ -148,11 +148,11 @@ describe(`LaminarDB WebSocket fixtures at ${ENGINE_SHA}`, () => {
   it('counts append-only view rows and bounds the fold', () => {
     const fold = new ViewRowFold(2);
     fold.apply([{ seq: '3137', value: 'v3137' }, { seq: '3137', value: 'v3137' }]);
-    expect(fold.entries()).toEqual([{ key: expect.any(String), value: { seq: '3137', value: 'v3137' }, weight: 2n }]);
+    expect(fold.tail(2)).toEqual([{ key: expect.any(String), value: { seq: '3137', value: 'v3137' }, weight: 2n }]);
     fold.apply([{ seq: '3138', value: 'v3138' }, { seq: '3139', value: 'v3139' }]);
-    expect(fold.size).toBe(2);
     expect(fold.evicted).toBe(1);
-    expect(fold.entries().map((row) => row.value.seq)).toEqual(['3138', '3139']);
+    expect(fold.tail(2).map((row) => row.value.seq)).toEqual(['3138', '3139']);
+    expect(fold.tail(1).map((row) => row.value.seq)).toEqual(['3139']);
     expect(() => fold.apply([{ seq: '1', __weight: 'x' }])).toThrow(/__weight/);
   });
 

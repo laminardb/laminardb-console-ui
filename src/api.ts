@@ -496,6 +496,18 @@ export class ApiError extends Error {
   }
 }
 
+/** GET /api/v1/streams also lists every materialized view; a name in both lists is a view. */
+export function streamsExcludingViews(streams: StreamInfo[], views: MaterializedViewInfo[]): StreamInfo[] {
+  const viewNames = new Set(views.map((view) => view.name));
+  return streams.filter((stream) => !viewNames.has(stream.name));
+}
+
+/** A failure's message, prefixed with its stable `LDB-xxxx` code when the message does not already carry it. */
+export function errorText(error: unknown, fallback: string): string {
+  if (error instanceof ApiError && error.code && !error.message.includes(error.code)) return `[${error.code}] ${error.message}`;
+  return error instanceof Error ? error.message : fallback;
+}
+
 /** True for a canonical lowercase, hyphenated, non-nil UUID (the engine's operation identity). */
 export function isOperationUuid(value: string): boolean {
   return UUID_PATTERN.test(value) && value !== NIL_UUID;

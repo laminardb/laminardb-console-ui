@@ -1,4 +1,4 @@
-import { M, samples, valueMatching } from './metrics';
+import { M, labeledValues, valueMatching } from './metrics';
 import type { MetricsSnapshot } from './metrics';
 
 /**
@@ -14,19 +14,24 @@ export interface MetricCount {
   count: number;
 }
 
+export interface ConnectorFlag {
+  label: string;
+  isHealthy: boolean;
+}
+
 export interface ConnectorInstanceHealth {
   connector: InstanceConnector;
   direction: 'source' | 'sink';
   /** The source or sink name the series are labelled with. */
   relation: string;
   /** Messages handed to the pipeline, published, put or journaled. */
-  messages: MetricCount | null;
+  messages: MetricCount;
   /** Work held open until a checkpoint is durable or the broker confirms. */
   pending: MetricCount | null;
   /** Nonzero redelivery, rejection and outcome counters. */
   incidents: MetricCount[];
   /** FIX session state; empty for queue connectors. */
-  flags: string[];
+  flags: ConnectorFlag[];
 }
 
 interface InstanceFamilies {
@@ -35,6 +40,7 @@ interface InstanceFamilies {
   messages: { name: string; label: string };
   pending?: { name: string; label: string };
   incidents: { name: string; label: string }[];
+  flags?: (snap: MetricsSnapshot, labels: Record<string, string>) => ConnectorFlag[];
 }
 
 const FAMILIES: readonly InstanceFamilies[] = [
@@ -87,49 +93,48 @@ const FAMILIES: readonly InstanceFamilies[] = [
       { name: M.fixSourceDuplicateConflicts, label: 'conflicting retransmissions' },
       { name: M.fixSourceProjectionErrors, label: 'projection errors' },
     ],
+    flags: fixFlags,
   },
 ];
+
+function byLabel(left: { label: string }, right: { label: string }): number {
+  return left.label.localeCompare(right.label);
+}
+
+function fixFlags(snap: MetricsSnapshot, labels: Record<string, string>): ConnectorFlag[] {
+  const flags: ConnectorFlag[] = [];
+  const loggedOn = valueMatching(snap, M.fixSourceLoggedOn, labels);
+  if (loggedOn !== undefined) flags.push(loggedOn === 1 ? { label: 'logged on', isHealthy: true } : { label: 'logged off', isHealthy: false });
+  if (valueMatching(snap, M.fixSourceJournalPaused, labels) === 1) flags.push({ label: 'intake paused: journal full', isHealthy: false });
+  if (valueMatching(snap, M.fixSourceFeedIncomplete, labels) === 1) flags.push({ label: 'feed incomplete after a sequence reset', isHealthy: false });
+  return flags;
+}
 
 function count(snap: MetricsSnapshot, family: { name: string; label: string }, labels: Record<string, string>): MetricCount | null {
   const value = valueMatching(snap, family.name, labels);
   return value === undefined ? null : { label: family.label, count: value };
 }
 
-function fixFlags(snap: MetricsSnapshot, labels: Record<string, string>): string[] {
-  const flags: string[] = [];
-  const loggedOn = valueMatching(snap, M.fixSourceLoggedOn, labels);
-  if (loggedOn !== undefined) flags.push(loggedOn === 1 ? 'logged on' : 'logged off');
-  if (valueMatching(snap, M.fixSourceJournalPaused, labels) === 1) flags.push('intake paused: journal full');
-  if (valueMatching(snap, M.fixSourceFeedIncomplete, labels) === 1) flags.push('feed incomplete after a sequence reset');
-  return flags;
-}
 
 /** One row per labelled RabbitMQ, IBM MQ or FIX instance, ordered by connector, direction and name. */
 export function connectorInstances(snap: MetricsSnapshot | null): ConnectorInstanceHealth[] {
   if (!snap) return [];
-  const rows: ConnectorInstanceHealth[] = [];
-  for (const families of FAMILIES) {
-    const names = new Set(
-      samples(snap, families.messages.name)
-        .map((sample) => sample.labels[families.direction])
-        .filter((relation): relation is string => relation !== undefined),
-    );
-    for (const relation of [...names].sort()) {
+  return FAMILIES.flatMap((families) => labeledValues(snap, families.messages.name, families.direction)
+    .sort(byLabel)
+    .map(({ label: relation, value: messages }) => {
       const labels = { [families.direction]: relation };
-      rows.push({
+      return {
         connector: families.connector,
         direction: families.direction,
         relation,
-        messages: count(snap, families.messages, labels),
+        messages: { label: families.messages.label, count: messages },
         pending: families.pending ? count(snap, families.pending, labels) : null,
         incidents: families.incidents
           .map((family) => count(snap, family, labels))
           .filter((incident): incident is MetricCount => incident !== null && incident.count > 0),
-        flags: families.connector === 'fix' ? fixFlags(snap, labels) : [],
-      });
-    }
-  }
-  return rows;
+        flags: families.flags?.(snap, labels) ?? [],
+      };
+    }));
 }
 
 export interface FpmlDecodeHealth {
@@ -143,17 +148,12 @@ export interface FpmlDecodeHealth {
 /** FpML decoding per source that reads FORMAT FPML. */
 export function fpmlDecodeHealth(snap: MetricsSnapshot | null): FpmlDecodeHealth[] {
   if (!snap) return [];
-  const sources = new Set(
-    samples(snap, M.fpmlDocumentsAccepted)
-      .map((sample) => sample.labels.source)
-      .filter((source): source is string => source !== undefined),
-  );
-  return [...sources].sort().map((source) => ({
+  return labeledValues(snap, M.fpmlDocumentsAccepted, 'source').sort(byLabel).map(({ label: source, value: accepted }) => ({
     source,
-    accepted: valueMatching(snap, M.fpmlDocumentsAccepted, { source }) ?? 0,
+    accepted,
     rows: valueMatching(snap, M.fpmlRows, { source }) ?? 0,
-    rejected: samples(snap, M.fpmlDocumentsRejected)
-      .filter((sample) => sample.labels.source === source && sample.value > 0)
-      .map((sample) => ({ label: sample.labels.stage ?? 'unknown stage', count: sample.value })),
+    rejected: labeledValues(snap, M.fpmlDocumentsRejected, 'stage', { source })
+      .filter((stage) => stage.value > 0)
+      .map(({ label, value }) => ({ label, count: value })),
   }));
 }

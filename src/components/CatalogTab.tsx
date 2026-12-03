@@ -3,7 +3,7 @@ import {
   Activity, AlertCircle, ArrowRight, Cpu, Database, Info, Layers, PlusCircle, Radio,
   RefreshCw, Table2, Trash2, X, Zap
 } from 'lucide-react';
-import { ApiError, api } from '../api';
+import { ApiError, api, streamsExcludingViews } from '../api';
 import type {
   ConnectorInfo, ConnectorsResponse, MaterializedViewInfo, ProcessFunctionInfo, SinkInfo, SourceInfo,
   SqlResponse, StreamInfo,
@@ -74,6 +74,7 @@ export default function CatalogTab() {
   const [sinks, setSinks] = useState<SinkInfo[]>([]);
   const [streams, setStreams] = useState<StreamInfo[]>([]);
   const [mvs, setMvs] = useState<MaterializedViewInfo[]>([]);
+  const streamsOnly = streamsExcludingViews(streams, mvs);
   const [tables, setTables] = useState<TableRow[]>([]);
   const [connectors, setConnectors] = useState<ConnectorsResponse | null>(null);
   const [processFunctions, setProcessFunctions] = useState<ProcessFunctionInfo[]>([]);
@@ -236,7 +237,7 @@ export default function CatalogTab() {
               active: selectedItem?.type === 'source' && selectedItem.name === s.name,
               onClick: () => setSelectedItem({ type: 'source', name: s.name, watermarkColumn: s.watermark_column }),
             })))}
-            {sidebarSection('Streams', <Zap size={10} />, streams.map((s) => ({
+            {sidebarSection('Streams', <Zap size={10} />, streamsOnly.map((s) => ({
               name: s.name,
               active: selectedItem?.type === 'stream' && selectedItem.name === s.name,
               onClick: () => setSelectedItem({ type: 'stream', name: s.name, sql: s.sql }),
@@ -531,7 +532,7 @@ export default function CatalogTab() {
         <RelationWizard
           connectors={connectors}
           sources={sources}
-          streams={streams}
+          streams={streamsOnly}
           mvs={mvs}
           pipelineState={pipelineState}
           clusterMode={clusterMode}
@@ -748,8 +749,8 @@ function RelationWizard({ connectors, sources, streams, mvs, pipelineState, clus
       emitEveryAmount,
       emitEveryUnit,
       retainHistory,
-      viewRetention: relationType === 'mv' ? viewRetention : '',
-      viewFreshness: relationType === 'mv' ? viewFreshness : '',
+      viewRetention,
+      viewFreshness,
     }));
   };
 

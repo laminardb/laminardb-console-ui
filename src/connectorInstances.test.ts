@@ -57,7 +57,10 @@ describe('per-instance connector health', () => {
     expect(rows[0].incidents).toEqual([]);
     expect(rows[2].incidents).toEqual([{ label: 'unknown outcome', count: 1 }]);
     expect(rows[3].pending).toBeNull();
-    expect(rows[4].flags).toEqual(['logged off', 'intake paused: journal full']);
+    expect(rows[4].flags).toEqual([
+      { label: 'logged off', isHealthy: false },
+      { label: 'intake paused: journal full', isHealthy: false },
+    ]);
     expect(rows[4].pending?.count).toBe(40);
   });
 

@@ -606,7 +606,7 @@ export const M = {
 // ---------------------------------------------------------------------------
 // Subsystem grouping for the metrics browser (first match wins)
 
-const SUBSYSTEM_RULES: { test: RegExp; group: string }[] = [
+const SUBSYSTEM_RULES: { test: RegExp; group: string; isConnector?: true }[] = [
   { test: /^laminardb_checkpoint|^laminardb_sink_precommit/, group: 'Checkpointing' },
   { test: /^laminardb_checkpoints_/, group: 'Checkpointing' },
   { test: /^laminardb_(managed_state_|memory_budget_)/, group: 'Managed state & budgets' },
@@ -620,18 +620,18 @@ const SUBSYSTEM_RULES: { test: RegExp; group: string }[] = [
   { test: /^laminardb_temporal_filter_/, group: 'Temporal filters' },
   { test: /^laminardb_lookup_/, group: 'Lookup joins' },
   { test: /^laminardb_sink_/, group: 'Sink write path' },
-  { test: /^laminardb_kafka_/, group: 'Kafka connector' },
-  { test: /^laminardb_nats_/, group: 'NATS connector' },
-  { test: /^laminardb_postgres_cdc_/, group: 'Postgres CDC' },
-  { test: /^laminardb_postgres_sink_/, group: 'Postgres sink' },
-  { test: /^laminardb_mongodb_/, group: 'MongoDB connector' },
-  { test: /^laminardb_iceberg_/, group: 'Iceberg connector' },
-  { test: /^laminardb_(lakehouse_|delta_)/, group: 'Lakehouse sinks' },
-  { test: /^laminardb_websocket_(source|sink)_/, group: 'WebSocket connector' },
-  { test: /^laminardb_rabbitmq_/, group: 'RabbitMQ connector' },
-  { test: /^laminardb_ibmmq_/, group: 'IBM MQ connector' },
-  { test: /^laminardb_fix_source_/, group: 'FIX connector' },
-  { test: /^laminardb_fpml_/, group: 'FpML decoding' },
+  { test: /^laminardb_kafka_/, group: 'Kafka connector', isConnector: true },
+  { test: /^laminardb_nats_/, group: 'NATS connector', isConnector: true },
+  { test: /^laminardb_postgres_cdc_/, group: 'Postgres CDC', isConnector: true },
+  { test: /^laminardb_postgres_sink_/, group: 'Postgres sink', isConnector: true },
+  { test: /^laminardb_mongodb_/, group: 'MongoDB connector', isConnector: true },
+  { test: /^laminardb_iceberg_/, group: 'Iceberg connector', isConnector: true },
+  { test: /^laminardb_(lakehouse_|delta_)/, group: 'Lakehouse sinks', isConnector: true },
+  { test: /^laminardb_websocket_(source|sink)_/, group: 'WebSocket connector', isConnector: true },
+  { test: /^laminardb_rabbitmq_/, group: 'RabbitMQ connector', isConnector: true },
+  { test: /^laminardb_ibmmq_/, group: 'IBM MQ connector', isConnector: true },
+  { test: /^laminardb_fix_source_/, group: 'FIX connector', isConnector: true },
+  { test: /^laminardb_fpml_/, group: 'FpML decoding', isConnector: true },
   { test: /^laminardb_(events_|cycles_|batches_|queries_|cycle_|operator_process_)/, group: 'Engine' },
   { test: /^laminardb_(uptime|reload|ws_connections)/, group: 'Server' },
   { test: /^laminardb_process_/, group: 'Process' },
@@ -644,6 +644,13 @@ export function subsystemOf(name: string): string {
   return 'Other';
 }
 
+/** Whether any connector-specific family is in the scrape (a connector is instantiated on this node). */
+export function hasConnectorFamily(snap: MetricsSnapshot | null): boolean {
+  if (!snap) return false;
+  const connectorRules = SUBSYSTEM_RULES.filter((rule) => rule.isConnector);
+  return [...snap.families.keys()].some((name) => connectorRules.some((rule) => rule.test.test(name)));
+}
+
 // ---------------------------------------------------------------------------
 // Formatting helpers
 
@@ -654,6 +661,13 @@ export function formatBytes(bytes: number | undefined): string {
   const i = Math.min(units.length - 1, Math.max(0, Math.floor(Math.log2(Math.abs(bytes)) / 10)));
   const v = bytes / 2 ** (10 * i);
   return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${units[i]}`;
+}
+
+/** A wire u64 of Unix milliseconds as local time; `0` means the engine did not record one. */
+export function formatUnixMillis(milliseconds: string): string {
+  if (milliseconds === '0') return 'Not recorded';
+  const date = new Date(Number(milliseconds));
+  return Number.isNaN(date.getTime()) ? milliseconds : date.toLocaleString();
 }
 
 export function formatCompact(n: number | undefined): string {

@@ -146,7 +146,7 @@ export function topologyStatementProblems(statements: string[]): string[] {
     const view = VIEW_STATEMENT.exec(text);
     if (view) {
       const name = viewName(view[2]);
-      if (view[1].toUpperCase() === 'DROP') droppedViews.add(name);
+      if (isDrop) droppedViews.add(name);
       else if (droppedViews.has(name)) {
         problems.push(`${label}: materialized view '${name}' cannot be dropped and recreated in one migration; create it in a later one.`);
       }

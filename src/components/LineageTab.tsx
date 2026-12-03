@@ -34,6 +34,12 @@ const parseRelationConfig = (sql?: string | null): { key: string; value: string;
   return pairs;
 };
 
+/** The graph reports materialized views and planner stages as Stream nodes; /api/v1/mvs names the views. */
+function graphNodeKind(node: GraphNode, viewNames: ReadonlySet<string>): string {
+  if (describeOperator(node.name).role === 'stage') return 'Internal stage';
+  return viewNames.has(node.name) ? 'Materialized view' : node.node_type;
+}
+
 export default function LineageTab() {
   const [graphData, setGraphData] = useState<{ nodes: GraphNode[]; edges: GraphEdge[] } | null>(null);
   const [graphLoading, setGraphLoading] = useState(false);
@@ -79,7 +85,7 @@ export default function LineageTab() {
       if (node.node_type === 'Stream') {
         const identity = describeOperator(node.name);
         if (identity.role === 'stage') return `INTERNAL STAGE ${identity.stageIndex} • ${identity.owner}`;
-        return viewNames.has(node.name) ? 'MATERIALIZED VIEW' : 'STREAM';
+        return graphNodeKind(node, viewNames).toUpperCase();
       }
       if (!node.sql) return (node.node_type as string).toUpperCase();
 
@@ -255,9 +261,7 @@ export default function LineageTab() {
   };
 
   const selectedIdentity = selectedGraphNode ? describeOperator(selectedGraphNode.name) : null;
-  const selectedKind = selectedIdentity?.role === 'stage'
-    ? 'Internal stage'
-    : selectedGraphNode && viewNames.has(selectedGraphNode.name) ? 'Materialized view' : selectedGraphNode?.node_type;
+  const selectedKind = selectedGraphNode ? graphNodeKind(selectedGraphNode, viewNames) : undefined;
 
   return (
     <section className="lineage-layout tab-page" aria-labelledby="lineage-title">

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, BarChart3, RefreshCw } from 'lucide-react';
-import { api } from '../api';
+import { api, errorText } from '../api';
 import type { NodeInfo, VnodeLoadReport } from '../api';
 import { formatBytes } from '../metrics';
 import { operatorLabel } from '../operatorNames';
@@ -11,14 +11,16 @@ const REFRESH_INTERVAL_MS = 15_000;
 /** Largest vnode at this multiple of the mean is flagged as skewed. */
 const SKEW_WARNING_RATIO = 4;
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : 'Could not read the vnode load report.';
-}
-
 /**
  * How each keyed operator's state spreads over vnodes: every participant's
  * committed frame bytes, and the answering node's live state.
  */
+function skewCell(skew: number | null) {
+  if (skew === null) return '—';
+  const ratio = `${skew.toFixed(1)}×`;
+  return skew >= SKEW_WARNING_RATIO ? <span className="badge badge-amber">{ratio}</span> : ratio;
+}
+
 export default function VnodeLoadPanel({ nodes }: { nodes: NodeInfo[] }) {
   const [report, setReport] = useState<VnodeLoadReport | null>(null);
   const [loadError, setLoadError] = useState('');
@@ -30,16 +32,25 @@ export default function VnodeLoadPanel({ nodes }: { nodes: NodeInfo[] }) {
       setReport(await api.getClusterVnodeLoad());
       setLoadError('');
     } catch (error) {
-      setLoadError(errorText(error));
+      setLoadError(errorText(error, 'Could not read the vnode load report.'));
     } finally {
       setLoading(false);
     }
   }, []);
 
+  // The next read is scheduled after the last one finishes, and skipped while the page is hidden.
   useEffect(() => {
-    void refresh();
-    const interval = window.setInterval(() => void refresh(), REFRESH_INTERVAL_MS);
-    return () => window.clearInterval(interval);
+    let timer: number | undefined;
+    let isMounted = true;
+    const poll = async () => {
+      if (!document.hidden) await refresh();
+      if (isMounted) timer = window.setTimeout(() => void poll(), REFRESH_INTERVAL_MS);
+    };
+    void poll();
+    return () => {
+      isMounted = false;
+      window.clearTimeout(timer);
+    };
   }, [refresh]);
 
   const summaries = useMemo(() => (report?.operators ?? []).map(summarizeOperatorLoad), [report]);
@@ -94,13 +105,7 @@ export default function VnodeLoadPanel({ nodes }: { nodes: NodeInfo[] }) {
                   <td className="numeric-cell">{summary.vnodeCount}</td>
                   <td className="numeric-cell">{formatBytes(Number(summary.committedBytes))}</td>
                   <td className="numeric-cell">{summary.largestVnode ? `#${summary.largestVnode.vnode} · ${formatBytes(Number(summary.largestVnode.committedBytes))}` : '—'}</td>
-                  <td className="numeric-cell">
-                    {summary.committedSkew === null
-                      ? '—'
-                      : summary.committedSkew >= SKEW_WARNING_RATIO
-                        ? <span className="badge badge-amber">{summary.committedSkew.toFixed(1)}×</span>
-                        : `${summary.committedSkew.toFixed(1)}×`}
-                  </td>
+                  <td className="numeric-cell">{skewCell(summary.committedSkew)}</td>
                   <td className="numeric-cell">
                     {summary.liveVnodeCount === 0
                       ? '—'

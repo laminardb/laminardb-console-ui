@@ -98,12 +98,12 @@ function isAcceptedFormat(connector: string, format: string): boolean {
 }
 
 /** FORMAT choices: the grammar's codecs plus every format the connector names. */
-export function sourceFormatOptions(caps: SchemaCapabilities | null | undefined, connector = ''): string[] {
+export function sourceFormatOptions(caps: SchemaCapabilities | null | undefined, connector: string): string[] {
   const named = [...(caps?.metadata_formats ?? []), ...(caps?.built_in_formats ?? [])].map((item) => item.toUpperCase());
   return Array.from(new Set<string>([...SOURCE_FORMATS, ...named])).filter((format) => isAcceptedFormat(connector, format));
 }
 
-export function sinkFormatOptions(connector = ''): string[] {
+export function sinkFormatOptions(connector: string): string[] {
   return SINK_FORMATS.filter((format) => isAcceptedFormat(connector, format));
 }
 

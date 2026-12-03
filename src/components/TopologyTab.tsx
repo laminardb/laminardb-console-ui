@@ -3,7 +3,7 @@ import {
   AlertCircle, CheckCircle, GitMerge, History, Info, ListChecks, Network, RefreshCw, Search,
   ShieldAlert,
 } from 'lucide-react';
-import { ApiError, api, isOperationUuid, newOperationId } from '../api';
+import { ApiError, api, errorText, isOperationUuid, newOperationId } from '../api';
 import type {
   AssignmentSnapshot, ClusterTopologyStatus, ClusterTopologyValidation,
   NodeInfo, TopologyAdmissionStatus, WireU64,
@@ -62,11 +62,6 @@ const REQUIREMENT_LABELS: Record<string, string> = {
 function outcomeUncertain(error: unknown): boolean {
   if (error instanceof ApiError) return error.status === 503 || error.status === 504;
   return error instanceof TypeError;
-}
-
-function errorText(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) return error.code && !error.message.includes(error.code) ? `[${error.code}] ${error.message}` : error.message;
-  return error instanceof Error ? error.message : fallback;
 }
 
 function shortSha(sha: string): string {

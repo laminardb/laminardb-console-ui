@@ -3,8 +3,9 @@ import {
   AlertCircle, AlertTriangle, CheckCircle, CircleStop, Play, Radio,
   RefreshCw, RotateCcw, Trash2, Zap,
 } from 'lucide-react';
-import { ApiError, api } from '../api';
+import { ApiError, api, errorText, streamsExcludingViews } from '../api';
 import type { MaterializedViewInfo, ReadCut, ReadLevel, StreamInfo, TopologyAdmissionStatus, WireU64 } from '../api';
+import { formatUnixMillis } from '../metrics';
 import { splitSqlStatements } from '../sqlStatements';
 import { trackOperation } from '../topologyOperations';
 import { TopologyOperationCard } from './TopologyOperation';
@@ -57,11 +58,6 @@ type SubscriptionStatus =
   | 'gap'
   | 'error';
 
-function errorText(error: unknown, fallback: string): string {
-  if (error instanceof ApiError && error.code && !error.message.includes(error.code)) return `[${error.code}] ${error.message}`;
-  return error instanceof Error ? error.message : fallback;
-}
-
 /** Hint for committed-read statuses the read path maps from CommittedReadError. */
 function readErrorHint(error: unknown): string {
   if (!(error instanceof ApiError)) return '';
@@ -70,9 +66,35 @@ function readErrorHint(error: unknown): string {
   return '';
 }
 
+type RuntimeMode = 'checking' | 'single' | 'cluster' | 'unknown';
+
+function attachMessage(isView: boolean, isCluster: boolean, epoch: string | undefined): string {
+  if (isView && isCluster) {
+    return epoch === undefined
+      ? 'Attached at the newest committed checkpoint: the view’s rows there, then its change at each later commit.'
+      : `Reading the view’s rows at committed epoch ${epoch}, then its change at each later commit.`;
+  }
+  if (isView) return 'Attached: the view’s current rows, then each change as it is applied.';
+  if (isCluster) {
+    return epoch === undefined
+      ? 'Attached at the current committed tail. Rows become visible after later whole-cluster checkpoint commits.'
+      : `Replaying the durable committed suffix strictly after epoch ${epoch}, then following later checkpoint commits.`;
+  }
+  return epoch === undefined
+    ? 'Attached at the live tail. Rows sequenced after attachment will be shown.'
+    : `Replaying entries strictly after retained barrier epoch ${epoch}, then following live output.`;
+}
+
+function asOfEpochHelp(isView: boolean, runtimeMode: RuntimeMode): string {
+  if (isView && runtimeMode === 'single') return 'A single-node view subscription always starts from the view’s current rows; the server refuses AS OF for it.';
+  if (isView) return 'Reads the view’s rows at this retained committed epoch, then its later changes. Checkpoint cleanup may have retired an old epoch.';
+  return runtimeMode === 'cluster'
+    ? 'Replays from every partition’s exclusive frontier after a retained committed epoch. History is durable in verified checkpoint segments, but byte-bounded and may be pruned.'
+    : 'Replays strictly after a retained committed barrier; local history is in memory and is not durable across restart.';
+}
+
 function formatCut(cut: ReadCut): string {
-  const takenAt = new Date(Number(cut.taken_at_ms));
-  return `Committed read at epoch ${cut.epoch} · checkpoint ${cut.checkpoint_id} · taken ${Number.isNaN(takenAt.getTime()) ? `${cut.taken_at_ms} ms` : takenAt.toLocaleString()}`;
+  return `Committed read at epoch ${cut.epoch} · checkpoint ${cut.checkpoint_id} · taken ${formatUnixMillis(cut.taken_at_ms)}`;
 }
 
 function isDdlStatement(sql: string): boolean {
@@ -173,7 +195,7 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
   const [target, setTarget] = useState('');
   const [asOfInput, setAsOfInput] = useState('');
   const [targetError, setTargetError] = useState('');
-  const [runtimeMode, setRuntimeMode] = useState<'checking' | 'single' | 'cluster' | 'unknown'>('checking');
+  const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>('checking');
 
   const [subscriptionStatus, setSubscriptionStatus] = useState<SubscriptionStatus>('idle');
   const [subscriptionMessage, setSubscriptionMessage] = useState('');
@@ -195,18 +217,17 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
   const streamGenerationRef = useRef('');
   const observedPartitionsRef = useRef(new Set<string>());
 
-  // GET /api/v1/streams also lists every materialized view; a name in both is a view.
-  const targets = useMemo(() => {
-    const viewNames = new Set(materializedViews.map((view) => view.name));
-    return [
-      ...streams.filter((stream) => !viewNames.has(stream.name)).map((stream) => ({ name: stream.name, kind: 'stream' as const })),
-      ...materializedViews.map((view) => ({ name: view.name, kind: 'materialized view' as const })),
-    ].sort((left, right) => left.name.localeCompare(right.name));
-  }, [materializedViews, streams]);
+  const targets = useMemo(() => [
+    ...streamsExcludingViews(streams, materializedViews).map((stream) => ({ name: stream.name, kind: 'stream' as const })),
+    ...materializedViews.map((view) => ({ name: view.name, kind: 'materialized view' as const })),
+  ].sort((left, right) => left.name.localeCompare(right.name)), [materializedViews, streams]);
   const selectedTarget = targets.find((item) => item.name === target);
   const isViewTarget = selectedTarget?.kind === 'materialized view';
   // A single-node view subscription always starts from the view's current rows.
   const isLocalViewTarget = isViewTarget && runtimeMode === 'single';
+  const canSubscribe = Boolean(target) && (runtimeMode === 'single' || runtimeMode === 'cluster');
+  // The server default is committed on a cluster node and latest otherwise; min_epoch needs a committed or recent read.
+  const isMinEpochApplicable = (readLevel || (runtimeMode === 'cluster' ? 'committed' : 'latest')) !== 'latest';
 
   const refreshTargets = useCallback(async () => {
     setTargetError('');
@@ -271,21 +292,20 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
     setReadCut(null);
     const statements = splitSqlStatements(sqlText);
     try {
-      const minEpoch = readLevel === 'latest' ? undefined : normalizeU64Input(minEpochInput);
       const result = await api.executeSql(sqlText, {
-        ...(readLevel ? { read_level: readLevel } : {}),
-        ...(minEpoch === undefined ? {} : { min_epoch: minEpoch }),
+        read_level: readLevel || undefined,
+        min_epoch: isMinEpochApplicable ? normalizeU64Input(minEpochInput) : undefined,
       });
       setSqlTruncated(Boolean(result.truncated));
       setReadCut(result.read_cut ?? null);
+      const statementLabel = `${result.result_type}${result.object_name ? ` ${result.object_name}` : ''}`;
       if (result.topology_operation) {
         // HTTP 202: admitted as a cluster topology migration, not yet applied.
         trackOperation({ operation_id: result.topology_operation.operation_id, origin: 'sql', statements });
         setSqlReceipt(result.topology_operation);
-        const admitted = `${result.result_type}${result.object_name ? ` ${result.object_name}` : ''}`;
         setSqlMessage(statements.length > 1
-          ? `${admitted} admitted as one atomic topology migration of ${statements.length} statements: they apply together at one checkpoint cut, or not at all.`
-          : `${admitted} admitted as an asynchronous topology migration.`);
+          ? `${statementLabel} admitted as one atomic topology migration of ${statements.length} statements: they apply together at one checkpoint cut, or not at all.`
+          : `${statementLabel} admitted as an asynchronous topology migration.`);
         return;
       }
       if (result.data) {
@@ -293,7 +313,7 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
       } else if (result.rows_affected !== undefined) {
         setSqlMessage(`${result.rows_affected} row${result.rows_affected === '1' ? '' : 's'} affected.`);
       } else {
-        setSqlMessage(`${result.result_type}${result.object_name ? ` ${result.object_name}` : ''} — OK`);
+        setSqlMessage(`${statementLabel} — OK`);
       }
       if (isDdlStatement(sqlText)) {
         onCatalogChanged?.();
@@ -355,21 +375,7 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
     socket.onopen = () => {
       if (socketRef.current !== socket) return;
       setSubscriptionStatus('live');
-      setSubscriptionMessage(
-        isViewTarget
-          ? runtimeMode === 'cluster'
-            ? (epoch === undefined
-                ? 'Attached at the newest committed checkpoint: the view’s rows there, then its change at each later commit.'
-                : `Reading the view’s rows at committed epoch ${epoch}, then its change at each later commit.`)
-            : 'Attached: the view’s current rows, then each change as it is applied.'
-          : runtimeMode === 'cluster'
-            ? (epoch === undefined
-                ? 'Attached at the current committed tail. Rows become visible after later whole-cluster checkpoint commits.'
-                : `Replaying the durable committed suffix strictly after epoch ${epoch}, then following later checkpoint commits.`)
-            : (epoch === undefined
-                ? 'Attached at the live tail. Rows sequenced after attachment will be shown.'
-                : `Replaying entries strictly after retained barrier epoch ${epoch}, then following live output.`),
-      );
+      setSubscriptionMessage(attachMessage(isViewTarget, runtimeMode === 'cluster', epoch));
     };
 
     socket.onmessage = (event) => {
@@ -403,15 +409,13 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
         }
 
         if (frame.type === 'data' && isViewTarget) {
-          if (runtimeMode === 'cluster' && !isClusterViewDataFrame(frame)) {
-            throw new Error('Cluster view data frame omitted committed_epoch and snapshot.');
-          }
           if (isClusterViewDataFrame(frame)) setLatestDataEpoch(frame.committed_epoch);
+          else if (runtimeMode === 'cluster') throw new Error('Cluster view data frame omitted committed_epoch and snapshot.');
           const fold = viewFoldRef.current;
           fold.apply(frame.data);
           setReceivedRows((count) => count + BigInt(frame.data.length));
           setEvictedViewRows(fold.evicted);
-          setCapturedRows(fold.entries().slice(-MAX_CAPTURED_ROWS));
+          setCapturedRows(fold.tail(MAX_CAPTURED_ROWS));
           return;
         }
 
@@ -508,7 +512,7 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
   }, [closeSocket, isViewTarget, runtimeMode, target]);
 
   const startSubscription = () => {
-    if (!target || runtimeMode === 'checking' || runtimeMode === 'unknown') return;
+    if (!canSubscribe) return;
     try {
       const epoch = isLocalViewTarget ? undefined : normalizeU64Input(asOfInput);
       openSubscription(epoch, false);
@@ -537,10 +541,8 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
   };
 
   const activeSubscription = subscriptionStatus === 'connecting' || subscriptionStatus === 'live';
-  const canSubscribe = Boolean(target) && (runtimeMode === 'single' || runtimeMode === 'cluster');
   // A folded view capture is the view's current rows; clearing it mid-subscription would leave bare changes.
   const canClearCapture = !(isViewTarget && activeSubscription);
-  const canResumeAfterProgress = !isLocalViewTarget;
 
   return (
     <div className="tab-page" aria-labelledby="worksheet-title">
@@ -622,7 +624,7 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
               value={minEpochInput}
               onChange={(event) => setMinEpochInput(event.target.value)}
               placeholder="Newest committed checkpoint"
-              disabled={readLevel === 'latest' || (readLevel === '' && runtimeMode !== 'cluster')}
+              disabled={!isMinEpochApplicable}
               aria-describedby="sql-min-epoch-help"
             />
             <span id="sql-min-epoch-help" className="field-help">
@@ -728,13 +730,7 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
               aria-describedby="subscription-epoch-help"
             />
             <span id="subscription-epoch-help" className="field-help">
-              {isLocalViewTarget
-                ? 'A single-node view subscription always starts from the view’s current rows; the server refuses AS OF for it.'
-                : isViewTarget
-                  ? 'Reads the view’s rows at this retained committed epoch, then its later changes. Checkpoint cleanup may have retired an old epoch.'
-                  : runtimeMode === 'cluster'
-                    ? 'Replays from every partition’s exclusive frontier after a retained committed epoch. History is durable in verified checkpoint segments, but byte-bounded and may be pruned.'
-                    : 'Replays strictly after a retained committed barrier; local history is in memory and is not durable across restart.'}
+              {asOfEpochHelp(isViewTarget, runtimeMode)}
             </span>
           </div>
         </div>
@@ -747,12 +743,12 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
               <Radio size={14} aria-hidden="true" /> {isViewTarget ? 'Subscribe to view' : asOfInput.trim() ? 'Replay and follow' : 'Attach live tail'}
             </button>
           )}
-          {(subscriptionStatus === 'interrupted' || subscriptionStatus === 'gap') && progress && canResumeAfterProgress && (
+          {(subscriptionStatus === 'interrupted' || subscriptionStatus === 'gap') && progress && !isLocalViewTarget && (
             <button className="btn btn-secondary" type="button" onClick={resumeAfterProgress}>
               <RotateCcw size={14} aria-hidden="true" /> {isViewTarget ? `Reread at epoch ${progress.epoch}` : `Resume after epoch ${progress.epoch}`}
             </button>
           )}
-          {(subscriptionStatus === 'interrupted' || (isLocalViewTarget && subscriptionStatus === 'gap')) && (!progress || !canResumeAfterProgress) && (
+          {(isLocalViewTarget ? subscriptionStatus === 'interrupted' || subscriptionStatus === 'gap' : subscriptionStatus === 'interrupted' && !progress) && (
             <button
               className="btn btn-secondary"
               type="button"

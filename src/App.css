@@ -976,17 +976,6 @@
   font-size: 12px;
 }
 
-.checkbox-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  font-size: 12px;
-}
-
-.checkbox-row input {
-  margin-top: 3px;
-}
-
 .button-row {
   display: flex;
   flex-wrap: wrap;

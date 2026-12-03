@@ -268,18 +268,20 @@ export class ViewRowFold {
     }
   }
 
-  get size(): number {
-    return this.rows.size;
-  }
-
   /** Distinct rows dropped to stay within the limit; a later retraction of one is lost. */
   get evicted(): number {
     return this.evictedRows;
   }
 
-  /** Rows with a nonzero net weight, in first-seen order. */
-  entries(): { key: string; value: Record<string, unknown>; weight: bigint }[] {
-    return Array.from(this.rows, ([key, row]) => ({ key, ...row }));
+  /** The last `count` rows with a nonzero net weight, in first-seen order; builds only those rows. */
+  tail(count: number): { key: string; value: Record<string, unknown>; weight: bigint }[] {
+    const rows: { key: string; value: Record<string, unknown>; weight: bigint }[] = [];
+    let skipped = this.rows.size - count;
+    for (const [key, row] of this.rows) {
+      if (skipped > 0) skipped -= 1;
+      else rows.push({ key, ...row });
+    }
+    return rows;
   }
 }
 

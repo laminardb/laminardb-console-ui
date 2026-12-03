@@ -6,7 +6,7 @@ import {
 import { api } from '../api';
 import type { CheckpointStatusRow } from '../api';
 import {
-  M, fetchMetricsSnapshot, formatBytes, formatCompact, formatSeconds, gaugeSeries,
+  M, fetchMetricsSnapshot, formatBytes, formatCompact, formatSeconds, formatUnixMillis, gaugeSeries,
   histogramMean, histogramQuantile, labeledValues, latestSnapshot, value,
 } from '../metrics';
 import type { MetricsSnapshot } from '../metrics';
@@ -16,14 +16,6 @@ interface ResultNotice {
   ok: boolean;
   title: string;
   detail: string;
-}
-
-function timestamp(value: string): string {
-  if (value === '0') return 'Not recorded';
-  const milliseconds = Number(value);
-  if (!Number.isFinite(milliseconds)) return value;
-  const date = new Date(milliseconds);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
 export default function CheckpointsTab() {
@@ -190,7 +182,7 @@ export default function CheckpointsTab() {
                     <td>{latest.sources || 'None'}</td>
                     <td>{latest.sinks || 'None'}</td>
                     <td>{latest.completed_this_runtime}</td>
-                    <td>{timestamp(latest.timestamp_ms)}</td>
+                    <td>{formatUnixMillis(latest.timestamp_ms)}</td>
                   </tr>
                 ) : (
                   <tr><td colSpan={6} className="empty-table-cell">No status row returned.</td></tr>
@@ -212,7 +204,7 @@ export default function CheckpointsTab() {
           />
           <StatTile
             label="Freshness breaches"
-            value={formatCompact(freshnessBreaches.reduce((total, view) => total + view.value, 0))}
+            value={formatCompact(value(snapshot, M.mvFreshnessBreaches) ?? 0)}
             sub={freshnessBreaches.length
               ? freshnessBreaches.map((view) => `${view.label} ${formatCompact(view.value)}`).join(' · ')
               : 'No view read staler than its declared freshness'}
@@ -221,7 +213,7 @@ export default function CheckpointsTab() {
           />
           <StatTile
             label="View reads"
-            value={formatCompact(viewReads.reduce((total, level) => total + level.value, 0))}
+            value={formatCompact(value(snapshot, M.mvReads) ?? 0)}
             sub={viewReads.length ? viewReads.map((level) => `${level.label} ${formatCompact(level.value)}`).join(' · ') : 'No ad-hoc view reads yet'}
             icon={<Database size={16} aria-hidden="true" />}
           />
@@ -246,7 +238,7 @@ export default function CheckpointsTab() {
             label="Managed state budget"
             value={budgetRatio === undefined ? '—' : `${(budgetRatio * 100).toFixed(budgetRatio < 0.01 ? 2 : 0)}%`}
             sub="Of server.pipeline_max_managed_state_bytes (default 256 MiB); 100% halts the pipeline"
-            tone={budgetRatio !== undefined && budgetRatio >= 0.9 ? 'critical' : budgetRatio !== undefined && budgetRatio >= 0.75 ? 'warning' : 'default'}
+            tone={(budgetRatio ?? 0) >= 0.9 ? 'critical' : (budgetRatio ?? 0) >= 0.75 ? 'warning' : 'default'}
             icon={<AlertTriangle size={16} aria-hidden="true" />}
           />
           <StatTile label="Materialized-view storage" value={formatBytes(mvBytes)} icon={<Database size={16} aria-hidden="true" />} />

@@ -12,7 +12,7 @@ import type { ConnectorDdl } from '../connectorDdl';
 import { connectorInstances, fpmlDecodeHealth } from '../connectorInstances';
 import type { InstanceConnector, MetricCount } from '../connectorInstances';
 import {
-  M, fetchMetricsSnapshot, formatBytes, formatCompact, formatRate, formatSeconds, hasFamilyPrefix,
+  M, fetchMetricsSnapshot, formatBytes, formatCompact, formatRate, formatSeconds, hasConnectorFamily, hasFamilyPrefix,
   latestSnapshot, previousSnapshot, rate, rateSeries, samples, value, valueMatching,
 } from '../metrics';
 import type { MetricsSnapshot } from '../metrics';
@@ -173,10 +173,7 @@ export default function ConnectorsTab() {
   const isSourceWaiting = sourceWaits.some(isGrowing(M.sourceQueueWaitSeconds, 'source'));
   const isIntakePaused = intakePauses.some(isGrowing(M.intakePausedSeconds, 'reason'));
 
-  const anyConnectorFamily = [
-    'laminardb_kafka_', 'laminardb_postgres_', 'laminardb_mongodb_', 'laminardb_iceberg_', 'laminardb_lakehouse_', 'laminardb_delta_',
-    'laminardb_nats_', 'laminardb_websocket_', 'laminardb_rabbitmq_', 'laminardb_ibmmq_', 'laminardb_fix_source_', 'laminardb_fpml_',
-  ].some((prefix) => has(prefix));
+  const anyConnectorFamily = hasConnectorFamily(snap);
 
   return (
     <div className="tab-page" aria-labelledby="connectors-title">
@@ -523,7 +520,7 @@ export default function ConnectorsTab() {
                     <td>
                       <span className="badge badge-blue">{INSTANCE_CONNECTOR_NAMES[instance.connector]} {instance.direction}</span>
                       {instance.flags.map((flag) => (
-                        <span key={flag} className={`badge ${flag === 'logged on' ? 'badge-emerald' : 'badge-amber'}`} style={{ marginLeft: 6 }}>{flag}</span>
+                        <span key={flag.label} className={`badge ${flag.isHealthy ? 'badge-emerald' : 'badge-amber'}`} style={{ marginLeft: 6 }}>{flag.label}</span>
                       ))}
                     </td>
                     <td>{countText(instance.messages)}</td>
@@ -574,7 +571,7 @@ export default function ConnectorsTab() {
         />
         <StatTile
           label="Intake held back"
-          value={intakePauses.length ? formatSeconds(intakePauses.reduce((total, sample) => total + sample.value, 0)) : 'Never'}
+          value={intakePauses.length ? formatSeconds(v(M.intakePausedSeconds)) : 'Never'}
           sub={intakePauses.length
             ? `${isIntakePaused ? 'paused now · ' : ''}total ${intakePauses.map((sample) => `${sample.labels.reason ?? '?'} ${formatSeconds(sample.value)}`).join(' · ')}`
             : 'Not paused for a fence, output or port backpressure'}
