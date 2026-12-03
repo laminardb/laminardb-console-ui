@@ -98,13 +98,21 @@ export default function CheckpointsTab() {
     ? liveOperatorState.reduce((total, operator) => total + operator.value, 0)
     : undefined;
   const maxOperatorState = Math.max(...liveOperatorState.map((operator) => operator.value), 1);
+  const budgetRatio = value(snapshot, M.managedStateBudgetRatio);
+  const memoryBudgets = labeledValues(snapshot, M.memoryBudgetBytes, 'area');
+  const committedStalenessMs = value(snapshot, M.mvCommittedStalenessMs);
+  const viewReads = labeledValues(snapshot, M.mvReads, 'level');
+  const freshnessBreaches = labeledValues(snapshot, M.mvFreshnessBreaches, 'view').filter((view) => view.value > 0);
+  const recentWaitP95 = histogramQuantile(snapshot, M.mvRecentReadWait, 0.95);
+  const probeFailures = value(snapshot, M.mvRecencyProbeFailures);
+  const rowsBelowHorizon = value(snapshot, M.mvRowsBelowHorizon);
 
   return (
     <div className="tab-page" aria-labelledby="checkpoints-title">
       <header className="tab-heading">
         <div>
           <h1 id="checkpoints-title">Checkpoints & managed state</h1>
-          <p>Current checkpoint status and metrics emitted by the pinned 0.30 engine.</p>
+          <p>Current checkpoint status, committed view reads and managed state from the engine’s metrics.</p>
         </div>
         <button className="btn btn-primary" type="button" onClick={() => void triggerCheckpoint()} disabled={triggerLoading}>
           {triggerLoading ? <RefreshCw size={14} className="animate-spin" aria-hidden="true" /> : <Zap size={14} aria-hidden="true" />}
@@ -193,13 +201,62 @@ export default function CheckpointsTab() {
         </div>
       </section>
 
+      <section aria-labelledby="view-reads-title" className="section-stack">
+        <h2 id="view-reads-title">Committed view reads</h2>
+        <div className="grid-container grid-cols-4">
+          <StatTile
+            label="Committed staleness"
+            value={committedStalenessMs === undefined ? '—' : formatSeconds(committedStalenessMs / 1000)}
+            sub="Age of the newest checkpoint committed reads observe"
+            icon={<Timer size={16} aria-hidden="true" />}
+          />
+          <StatTile
+            label="Freshness breaches"
+            value={formatCompact(freshnessBreaches.reduce((total, view) => total + view.value, 0))}
+            sub={freshnessBreaches.length
+              ? freshnessBreaches.map((view) => `${view.label} ${formatCompact(view.value)}`).join(' · ')
+              : 'No view read staler than its declared freshness'}
+            tone={freshnessBreaches.length ? 'warning' : 'default'}
+            icon={<AlertTriangle size={16} aria-hidden="true" />}
+          />
+          <StatTile
+            label="View reads"
+            value={formatCompact(viewReads.reduce((total, level) => total + level.value, 0))}
+            sub={viewReads.length ? viewReads.map((level) => `${level.label} ${formatCompact(level.value)}`).join(' · ') : 'No ad-hoc view reads yet'}
+            icon={<Database size={16} aria-hidden="true" />}
+          />
+          <StatTile
+            label="Recent read wait p95"
+            value={formatSeconds(recentWaitP95)}
+            sub={[
+              probeFailures === undefined ? null : `${formatCompact(probeFailures)} recency probe failures`,
+              rowsBelowHorizon === undefined ? null : `${formatCompact(rowsBelowHorizon)} rows dropped behind retention`,
+            ].filter(Boolean).join(' · ') || 'No recent view reads yet'}
+            tone={(probeFailures ?? 0) > 0 ? 'warning' : 'default'}
+            icon={<RefreshCw size={16} aria-hidden="true" />}
+          />
+        </div>
+      </section>
+
       <section aria-labelledby="managed-state-title" className="section-stack">
         <h2 id="managed-state-title">Managed state accounting</h2>
-        <div className="grid-container grid-cols-3">
+        <div className="grid-container grid-cols-4">
           <StatTile label="Live accounted state" value={formatBytes(liveStateTotal)} sub="Sum of phase=live samples" icon={<Layers size={16} aria-hidden="true" />} />
+          <StatTile
+            label="Managed state budget"
+            value={budgetRatio === undefined ? '—' : `${(budgetRatio * 100).toFixed(budgetRatio < 0.01 ? 2 : 0)}%`}
+            sub="Of server.pipeline_max_managed_state_bytes (default 256 MiB); 100% halts the pipeline"
+            tone={budgetRatio !== undefined && budgetRatio >= 0.9 ? 'critical' : budgetRatio !== undefined && budgetRatio >= 0.75 ? 'warning' : 'default'}
+            icon={<AlertTriangle size={16} aria-hidden="true" />}
+          />
           <StatTile label="Materialized-view storage" value={formatBytes(mvBytes)} icon={<Database size={16} aria-hidden="true" />} />
           <StatTile label="Operators reporting" value={formatCompact(liveOperatorState.length)} icon={<Activity size={16} aria-hidden="true" />} />
         </div>
+        {memoryBudgets.length > 0 && (
+          <p className="protocol-note">
+            Per-node byte budgets: {memoryBudgets.map((budget) => `${budget.label.replace(/_/g, ' ')} ${formatBytes(budget.value)}`).join(' · ')}. Per-view, per-table and per-source limits are not included.
+          </p>
+        )}
         <div className="glass-card state-accounting-card">
           {liveOperatorState.length > 0 ? liveOperatorState.map((operator) => (
             <div key={operator.label} className="state-accounting-row">
@@ -210,13 +267,13 @@ export default function CheckpointsTab() {
         </div>
         <div className="notice notice-info" role="note">
           <AlertCircle size={16} aria-hidden="true" />
-          <span>This metric is operator-reported retained-state charge and a lower bound between reconciliation points. It excludes hash buckets, nested/shared payloads, allocator overhead and process RSS. LaminarDB 0.30 has no state-tier or state-memory-budget metrics.</span>
+          <span>This metric is operator-reported retained-state charge and a lower bound between reconciliation points. It excludes hash buckets, nested/shared payloads, allocator overhead and process RSS. There are no state-tier metrics.</span>
         </div>
       </section>
 
       <div className="notice notice-info" role="note">
         <AlertCircle size={16} aria-hidden="true" />
-        <span><code>RESTORE FROM CHECKPOINT</code> is parsed but returns unsupported. Recovery is automatic at startup. Checkpoint config fields are <code>url</code>, <code>interval</code>, <code>timeout</code>, <code>storage</code> and <code>max_node_data_bytes</code>; checkpoint config changes require restart.</span>
+        <span><code>RESTORE FROM CHECKPOINT</code> is parsed but returns unsupported. Recovery is automatic at startup. Checkpoint config fields are <code>url</code>, <code>interval</code>, <code>recent_read_interval</code>, <code>timeout</code>, <code>sink_epoch_gate_stall_timeout</code>, <code>storage</code> and <code>max_node_data_bytes</code>; checkpoint config changes require restart.</span>
       </div>
     </div>
   );

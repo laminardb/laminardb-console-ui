@@ -396,13 +396,6 @@ export default function OverviewTab() {
         </div>
       )}
 
-      {topology?.catalog.state === 'legacy_sealed' && (
-        <div className="notice notice-warning" role="status">
-          <AlertCircle size={16} aria-hidden="true" />
-          <span>This cluster’s catalog predates versioned topology. Adopt it on the Topology tab before running DDL against the running cluster.</span>
-        </div>
-      )}
-
       {pipelineState === 'Faulted' && pipelineLastError && (
         <div className="glass-card" role="alert" style={{ borderColor: 'hsl(var(--status-error))', background: 'rgba(239, 68, 68, 0.05)', padding: 12, display: 'flex', gap: 8, alignItems: 'flex-start' }}>
           <ShieldAlert size={16} style={{ color: 'hsl(var(--status-error))', marginTop: 2 }} />
@@ -475,7 +468,7 @@ export default function OverviewTab() {
               <GitMerge size={16} style={{ color: 'hsl(var(--primary))' }} aria-hidden="true" />
             </div>
             <div style={{ fontSize: 20, fontWeight: 700 }}>
-              {topology.committed_version ? `v${topology.committed_version}` : topology.catalog.state === 'legacy_sealed' ? 'Unadopted' : 'Uninitialized'}
+              {topology.committed_version ? `v${topology.committed_version}` : 'Uninitialized'}
             </div>
             <div style={{ fontSize: 12, color: 'hsl(var(--text-secondary))', marginTop: 4 }}>
               {topology.locally_active_version

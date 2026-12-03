@@ -5,7 +5,7 @@ import {
 } from './metrics';
 import type { MetricsSnapshot } from './metrics';
 
-const ENGINE_SHA = 'bd8f85e82ac3c23a5c3f4acc3500e20e79e15a56';
+const ENGINE_SHA = '37dec28ffce997b159000a8aaf0a684251cf78a1';
 
 describe(`LaminarDB Prometheus contract at ${ENGINE_SHA}`, () => {
   it('parses types, escaped labels, gauges, counters, and histograms', () => {
@@ -74,6 +74,21 @@ laminardb_pipeline_watermark NaN
     expect(subsystemOf(M.operatorProcessDuration)).toBe('Engine');
     // Registered as `laminar_schema_resolution_*` inside the `laminardb` registry.
     expect(M.schemaResolutionSeconds).toBe('laminardb_laminar_schema_resolution_seconds');
+  });
+
+  it('groups the 0.45 view-read, budget, vnode, shuffle and per-instance connector families', () => {
+    expect(subsystemOf(M.mvCommittedStalenessMs)).toBe('Materialized views');
+    expect(subsystemOf(M.managedStateBudgetRatio)).toBe('Managed state & budgets');
+    expect(subsystemOf(M.memoryBudgetBytes)).toBe('Managed state & budgets');
+    expect(subsystemOf(M.vnodeStateBytesMax)).toBe('Vnode load');
+    expect(subsystemOf(M.shuffleSendWaitSeconds)).toBe('Cluster & recovery');
+    expect(subsystemOf('laminardb_aggregate_shuffle_rows_total')).toBe('Cluster & recovery');
+    expect(subsystemOf(M.intakePausedSeconds)).toBe('Source admission');
+    expect(subsystemOf(M.rabbitmqSourceUnacked)).toBe('RabbitMQ connector');
+    expect(subsystemOf(M.ibmmqSourceUncommitted)).toBe('IBM MQ connector');
+    expect(subsystemOf(M.fixSourceLoggedOn)).toBe('FIX connector');
+    expect(subsystemOf(M.fpmlDecodeSeconds)).toBe('FpML decoding');
+    expect(subsystemOf(M.checkpointShuffleFlushWaves)).toBe('Checkpointing');
   });
 
   it('keeps Kafka reader-lag labels so lag can be shown per source, topic and partition', () => {

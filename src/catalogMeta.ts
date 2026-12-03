@@ -3,19 +3,21 @@
  *
  * Connector availability and option keys deliberately do not live here: the
  * server build is feature-gated, so the wizard uses GET /api/v1/connectors.
- * Delivery guarantees are also deliberately absent because the discovery
- * response does not expose the runtime admission contract, and several
- * guarantees depend on connector mode and cluster topology. The connector
- * notes below are DDL requirements the engine enforces at the pinned commit
- * (see docs/laminardb-v0.32-console-contract.md), not delivery claims.
+ * The discovery response does not expose delivery or cluster admission, so the
+ * connector notes below restate, per option that changes the outcome, the
+ * engine's docs/DELIVERY_GUARANTEES.md (generated from its admission code) and
+ * connector guides at the pinned commit (see
+ * docs/laminardb-v0.45-console-contract.md). The server stays authoritative.
  */
 
 import type { ConnectorInfo, SchemaCapabilities } from './api';
 
 // Format::parse in crates/laminar-connectors/src/serde/mod.rs. Debezium is
 // deserialize-only; Avro is available only when its server feature is built.
+// FPML (the `fpml` build feature) is offered only when a connector lists it in
+// its schema capabilities, through sourceFormatOptions.
 export const SOURCE_FORMATS = ['', 'JSON', 'CSV', 'RAW', 'DEBEZIUM', 'AVRO'] as const;
-export const SINK_FORMATS = ['', 'JSON', 'CSV', 'RAW', 'AVRO'] as const;
+const SINK_FORMATS = ['', 'JSON', 'CSV', 'RAW', 'AVRO'] as const;
 
 // EmitClause in crates/laminar-sql/src/parser/statements/mod.rs and
 // parse_emit_clause in parser/emit_parser.rs.
@@ -85,10 +87,24 @@ export function sourceColumnPolicy(connector: string, caps: SchemaCapabilities |
   return caps.bounded_sampling ? 'sampling' : 'required';
 }
 
+/** Grammar codecs a connector rejects at CREATE (rabbitmq/config/mod.rs, ibmmq/config/mod.rs). */
+const REJECTED_FORMATS: Record<string, readonly string[]> = {
+  rabbitmq: ['AVRO', 'DEBEZIUM'],
+  ibmmq: ['AVRO', 'DEBEZIUM'],
+};
+
+function isAcceptedFormat(connector: string, format: string): boolean {
+  return !REJECTED_FORMATS[connector.toLowerCase()]?.includes(format);
+}
+
 /** FORMAT choices: the grammar's codecs plus every format the connector names. */
-export function sourceFormatOptions(caps: SchemaCapabilities | null | undefined): string[] {
+export function sourceFormatOptions(caps: SchemaCapabilities | null | undefined, connector = ''): string[] {
   const named = [...(caps?.metadata_formats ?? []), ...(caps?.built_in_formats ?? [])].map((item) => item.toUpperCase());
-  return Array.from(new Set<string>([...SOURCE_FORMATS, ...named]));
+  return Array.from(new Set<string>([...SOURCE_FORMATS, ...named])).filter((format) => isAcceptedFormat(connector, format));
+}
+
+export function sinkFormatOptions(connector = ''): string[] {
+  return SINK_FORMATS.filter((format) => isAcceptedFormat(connector, format));
 }
 
 export function describeSchemaCapabilities(caps: SchemaCapabilities): string {
@@ -127,13 +143,15 @@ export interface ConnectorNote {
   text: string;
 }
 
+const CLUSTER_REJECTED: ConnectorNote = { tone: 'warning', text: 'Best effort only; cluster mode rejects it.' };
+
 const CONNECTOR_NOTES: Record<string, Partial<Record<'source' | 'sink', ConnectorNote[]>>> = {
   'postgres-cdc': {
     source: [
       { tone: 'warning', text: 'Declare explicit columns (a subset of the table is allowed) and a PRIMARY KEY identical to the table’s non-deferrable primary key. Non-key columns must be nullable so deletes can arrive as key-only tombstones.' },
       { tone: 'info', text: 'The publication must contain exactly the configured schema.table. slot.name is a prefix (≤46 bytes of [a-z0-9_]); the engine creates <prefix>_<16 hex>. Requires PostgreSQL 17+ and REPLICA IDENTITY FULL.' },
       { tone: 'info', text: 'output.mode=upsert (default) emits keyed puts and tombstones for keyed-mutation consumers. output.mode=changelog requires snapshot.mode=initial and a trailing __weight BIGINT NOT NULL column (+1/−1).' },
-      { tone: 'warning', text: 'Embedded and single-node deployments only; cluster admission rejects this singleton source. At-least-once delivery only.' },
+      { tone: 'warning', text: 'At-least-once only. A cluster runs it on one node at a time (the owner of its home vnode); there an upsert source may only be a temporal join’s right side (watermark on change.time.column, so no initial copy) or an interval-join input, and a source that copies cannot be added to a running cluster.' },
     ],
   },
   'mongodb-cdc': {
@@ -141,17 +159,18 @@ const CONNECTOR_NOTES: Record<string, Partial<Record<'source' | 'sink', Connecto
       { tone: 'info', text: 'output.mode=history (default) emits a fixed change-event schema (event_id, operation, document_key, full_document, resume_token, cluster_time_*, …); columns may be omitted.' },
       { tone: 'warning', text: 'output.mode=document is a typed keyed projection: PRIMARY KEY must be _id (plus shard keys), non-key columns must be nullable, full.document.mode must be required, and pipeline stages are rejected.' },
       { tone: 'info', text: 'snapshot.mode=initial copies existing documents before streaming; never starts from the change stream. objectid.columns and document.json.column shape ObjectId and raw-document output.' },
-      { tone: 'warning', text: 'Embedded and single-node deployments only; cluster admission rejects this singleton source.' },
+      { tone: 'warning', text: 'At-least-once (best effort also on one node). A cluster runs it on one node at a time and only with snapshot.mode=never; document mode may then be a temporal join’s right side or an interval-join input.' },
     ],
   },
   'delta-lake': {
     source: [
       { tone: 'info', text: 'read.mode=changes (default) reads the Change Data Feed — the table needs delta.enableChangeDataFeed=true — and emits table columns plus a trailing __weight BIGINT NOT NULL. Columns may be omitted; if declared they must keep __weight.' },
       { tone: 'info', text: 'starting.version: unset emits the current snapshot then every later commit; <n> starts at commit n without a snapshot; latest only follows new commits. read.mode=snapshot reads once.' },
-      { tone: 'warning', text: 'Embedded and single-node deployments only; cluster admission rejects this singleton source.' },
+      { tone: 'warning', text: 'A change feed is exactly-once certified. A cluster runs it on one node at a time and only on object storage (s3://, gs://, az://, uc://); a local table.path, a Glue catalog, read.mode=snapshot and adding the source to a running cluster are rejected.' },
     ],
     sink: [
       { tone: 'info', text: 'write.mode=upsert needs merge.key.columns. Under exactly-once delivery only write.mode=append is admitted. auto.create must be explicit.' },
+      { tone: 'warning', text: 'In a cluster, append on direct S3/S3A can be exactly-once and on Azure is at-least-once; write.mode=upsert is rejected.' },
     ],
   },
   kafka: {
@@ -159,26 +178,72 @@ const CONNECTOR_NOTES: Record<string, Partial<Record<'source' | 'sink', Connecto
       { tone: 'info', text: 'include.metadata and include.headers were removed; list metadata.columns (key, topic, partition, offset, timestamp, timestamp_type, headers) instead.' },
     ],
     sink: [
-      { tone: 'warning', text: 'With server delivery = "exactly_once" (embedded/single-node), every Kafka sink needs commit.topic — a compacted topic distinct from topic — and dlq.topic is rejected. Each committed checkpoint becomes visible once to isolation.level=read_committed readers. Cluster Kafka output stays at-least-once.' },
-      { tone: 'info', text: 'envelope=upsert requires partition.count and routes each key to murmur2(key) % partitions. key.format chooses native, kafka, text or json key bytes.' },
+      { tone: 'warning', text: 'With server delivery = "exactly_once", every Kafka sink needs commit.topic — a compacted topic distinct from topic — and dlq.topic is rejected; in a cluster it also needs partition.count. Each committed checkpoint becomes visible once to isolation.level=read_committed readers.' },
+      { tone: 'info', text: 'envelope=upsert requires partition.count and routes each key to murmur2(key) % partitions; in a cluster its input is placed by that key. key.format chooses native, kafka, text or json key bytes.' },
     ],
   },
   iceberg: {
     source: [
-      { tone: 'info', text: 'read.mode=append follows new snapshots (replayable); read.mode=snapshot reads once; changelog is rejected.' },
+      { tone: 'info', text: 'read.mode=append follows new snapshots (replayable, exactly-once certified); read.mode=snapshot reads once (best effort); changelog is rejected.' },
+      { tone: 'warning', text: 'In a cluster a snapshot read is rejected and an append read needs read.splits = n, one channel per vnode owner. n is part of the source’s identity, and adding the source to a running cluster is rejected.' },
     ],
     sink: [
       { tone: 'info', text: 'Only write.mode=append is supported; schema.evolution.mode=strict. auto.create must be explicit.' },
     ],
   },
+  files: {
+    source: [
+      { tone: 'warning', text: 'A cluster needs an object-store path (s3://, gs://, az://) with splits = n; without splits cluster mode rejects the source, and it cannot be added to a running cluster. n is part of the source’s identity.' },
+      { tone: 'info', text: 'Object-store paths take CSV, JSON or text with declared columns; Parquet, Arrow IPC, FpML and schema inference need a local path. Write each file elsewhere and rename it in: a file must be complete and unchanged once listed.' },
+    ],
+    sink: [
+      { tone: 'warning', text: 'Writes only to a local path, at-least-once or best effort; cluster mode rejects it.' },
+    ],
+  },
+  nats: {
+    source: [
+      { tone: 'info', text: 'consumer.mode = \'replay\' keeps the stream sequence in the checkpoint and is exactly-once certified; it is the only mode a cluster admits (one node at a time, or with splits = n one channel per subject partition). The default durable-consumer mode is best effort.' },
+    ],
+  },
+  generator: {
+    source: [
+      { tone: 'info', text: 'Cluster mode rejects it unless splits = n is set.' },
+    ],
+  },
+  websocket: { source: [CLUSTER_REJECTED], sink: [CLUSTER_REJECTED] },
+  otel: { source: [CLUSTER_REJECTED] },
+  rabbitmq: {
+    source: [
+      { tone: 'warning', text: 'Needs checkpointing and at-least-once delivery: a message is acknowledged only once the checkpoint holding it is durable. Exactly-once and best-effort pipelines reject it.' },
+      { tone: 'info', text: 'Classic and quorum queues only; stream queues are rejected. A cluster runs it on one node at a time, and the broker redelivers what no committed checkpoint acknowledged. FORMAT JSON, CSV or RAW; FPML needs the fpml build feature and is rejected in cluster mode.' },
+    ],
+    sink: [
+      { tone: 'info', text: 'Publishes to one exchange with publisher confirms and mandatory routing; at-least-once (best effort also on one node). In a cluster every node is an independent writer.' },
+    ],
+  },
+  ibmmq: {
+    source: [
+      { tone: 'warning', text: 'Loads IBM’s MQ client library at run time (client.library or MQ_INSTALLATION_PATH). Needs checkpointing and at-least-once delivery; exactly-once, XA and best-effort pipelines reject it.' },
+      { tone: 'info', text: 'Gets under syncpoint and commits each checkpoint’s unit of work once it is durable; poison messages follow the queue’s BOTHRESH and BOQNAME. A cluster runs it on one node at a time and requires queue.manager; FPML sources are rejected there.' },
+    ],
+    sink: [
+      { tone: 'info', text: 'Puts under syncpoint and commits before each write returns: at-least-once (best effort also on one node). In a cluster every node is an independent writer.' },
+    ],
+  },
+  fix: {
+    source: [
+      { tone: 'warning', text: 'Embedded and single-node only: the receive journal and session state are node-local, so cluster mode rejects it. Initiator only, with checkpointing; at-least-once or exactly-once.' },
+      { tone: 'info', text: 'Sends only session messages. Qualify each venue with its own dictionary and conformance tests. fpml.field decodes an FpML document carried in a FIX field (fpml build feature).' },
+    ],
+  },
   'mongodb-sink': {
     sink: [
-      { tone: 'info', text: 'write.mode=cdc_replay replays a history-mode mongodb-cdc source; set replay.source.namespace (database.collection). upsert consumes a keyed changelog.' },
+      { tone: 'info', text: 'write.mode=cdc_replay replays a history-mode mongodb-cdc source; set replay.source.namespace (database.collection). upsert consumes a keyed changelog; in a cluster its input must be placed by its key.' },
     ],
   },
   'postgres-sink': {
     sink: [
-      { tone: 'info', text: 'write.mode=upsert with changelog.mode=true can consume a keyed CDC source directly in single-node mode when the primary key matches the source PRIMARY KEY.' },
+      { tone: 'info', text: 'write.mode=upsert with changelog.mode=true can consume a keyed CDC source directly when the primary key matches the source PRIMARY KEY; in a cluster the input must be placed by that key. At-least-once.' },
     ],
   },
 };
@@ -230,6 +295,10 @@ export interface RelationSqlInput {
   emitEveryAmount?: string;
   emitEveryUnit?: string;
   retainHistory?: string;
+  /** Append-only view retention: an interval, `'<n> rows'` or `'unbounded'`. */
+  viewRetention?: string;
+  /** Most a committed read of the view may lag, as an interval. */
+  viewFreshness?: string;
 }
 
 /**
@@ -292,7 +361,36 @@ export function buildRelationSql(input: RelationSqlInput): string {
       : '';
     return `CREATE STREAM ${input.name} AS\n${(input.selectSql || '').trim()}${emit}${history};`;
   }
-  return `CREATE MATERIALIZED VIEW ${input.name} AS\n${(input.selectSql || '').trim()}${emit};`;
+  const viewOptions = [
+    input.viewRetention?.trim() ? `retention = ${sqlStringLiteral(input.viewRetention.trim())}` : '',
+    input.viewFreshness?.trim() ? `freshness = ${sqlStringLiteral(input.viewFreshness.trim())}` : '',
+  ].filter(Boolean);
+  const withClause = viewOptions.length ? `\nWITH (${viewOptions.join(', ')})` : '';
+  return `CREATE MATERIALIZED VIEW ${input.name} AS\n${(input.selectSql || '').trim()}${emit}${withClause};`;
+}
+
+// WindowRewriter::parse_interval_string in laminar-sql parser/window_rewriter.
+const INTERVAL_UNIT = /^(MILLISECONDS?|MS|SECONDS?|S|MINUTES?|M|HOURS?|H|DAYS?|D)$/i;
+
+function isNonzeroInterval(value: string): boolean {
+  const [count, unit, ...rest] = value.trim().split(/\s+/);
+  if (!/^\d+$/.test(count ?? '') || BigInt(count) === 0n || rest.length > 0) return false;
+  return unit === undefined || INTERVAL_UNIT.test(unit);
+}
+
+/** parse_retention in laminar-sql parser/view_options.rs; empty keeps the 1 hour default. */
+export function validateViewRetention(value: string): string | null {
+  const text = value.trim();
+  if (!text || text.toLowerCase() === 'unbounded' || isNonzeroInterval(text)) return null;
+  if (/^[1-9]\d*\s+rows?$/i.test(text)) return null;
+  return `Retention '${text}' must be an interval such as '1 hour', a row count such as '10000 rows', or 'unbounded'.`;
+}
+
+/** parse_freshness in laminar-sql parser/view_options.rs. */
+export function validateViewFreshness(value: string): string | null {
+  const text = value.trim();
+  if (!text || isNonzeroInterval(text)) return null;
+  return `Freshness '${text}' must be a nonzero interval such as '10 seconds'.`;
 }
 
 /** Option-key aliases normalized by connector_manager.rs. */

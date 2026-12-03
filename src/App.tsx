@@ -4,7 +4,7 @@ import {
 } from 'lucide-react';
 import { api, getConnectionConfig, saveConnectionConfig } from './api';
 import type { ConnectionProbe } from './api';
-import { ENGINE_CONTRACT, ENGINE_CONTRACT_SHORT_SHA } from './contract';
+import { COMPATIBLE_ENGINE_VERSIONS, ENGINE_CONTRACT, ENGINE_CONTRACT_SHORT_SHA } from './contract';
 import OverviewTab from './components/OverviewTab';
 import CatalogTab from './components/CatalogTab';
 import WorksheetTab from './components/WorksheetTab';
@@ -34,6 +34,9 @@ const TABS: { key: TabKey; label: string; icon: React.ReactNode }[] = [
 function statusFromProbe(probe: ConnectionProbe): ConnectionStatus {
   return probe.readiness.ready && probe.control_plane_authenticated === true ? 'connected' : 'degraded';
 }
+
+/** AppState::serving_rejection reason while a cluster node completes a recovery round. */
+const COORDINATED_RECOVERY_REASON = 'completing coordinated recovery';
 
 function probeSummary(probe: ConnectionProbe | null, status: ConnectionStatus): string {
   if (status === 'checking') return 'Checking connection';
@@ -100,7 +103,8 @@ export default function App() {
   };
 
   const usable = probe !== null || connectionStatus === 'connected' || connectionStatus === 'degraded';
-  const versionMismatch = Boolean(probe?.health.version && probe.health.version !== ENGINE_CONTRACT.version);
+  const versionMismatch = Boolean(probe?.health.version && !COMPATIBLE_ENGINE_VERSIONS.includes(probe.health.version));
+  const isCompletingRecovery = Boolean(probe?.readiness.error?.includes(COORDINATED_RECOVERY_REASON));
 
   return (
     <div className="app-container">
@@ -209,6 +213,8 @@ export default function App() {
               ? `Connection lost${connectionError ? `: ${connectionError}` : '.'} The console is retaining the last successful state and will retry every 15 seconds.`
               : versionMismatch
               ? `This console was reviewed against LaminarDB ${ENGINE_CONTRACT.version} (${ENGINE_CONTRACT_SHORT_SHA}); the connected server reports ${probe?.health.version}. Protocol compatibility is not guaranteed.`
+              : isCompletingRecovery
+              ? 'This cluster node is completing coordinated recovery. Committed SQL reads and live subscriptions keep serving from committed checkpoints; DDL, catalog, pipeline and topology requests return 503 until the round finishes.'
               : `Server is reachable but not ready${probe?.readiness.error ? `: ${probe.readiness.error}` : '.'}`}
           </span>
         </div>

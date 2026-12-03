@@ -4,14 +4,17 @@ import {
   RefreshCw, RotateCcw, Trash2, Zap,
 } from 'lucide-react';
 import { ApiError, api } from '../api';
-import type { MaterializedViewInfo, StreamInfo, TopologyAdmissionStatus, WireU64 } from '../api';
+import type { MaterializedViewInfo, ReadCut, ReadLevel, StreamInfo, TopologyAdmissionStatus, WireU64 } from '../api';
+import { splitSqlStatements } from '../sqlStatements';
 import { trackOperation } from '../topologyOperations';
 import { TopologyOperationCard } from './TopologyOperation';
 import {
   dataFrameRowKeys,
   isClusterSubscriptionDataFrame,
+  isClusterViewDataFrame,
   normalizeU64Input,
   parseSubscriptionFrame,
+  ViewRowFold,
 } from '../subscription';
 import type { ClusterSubscriptionDataFrame, SubscriptionProgressFrame } from '../subscription';
 
@@ -36,6 +39,8 @@ interface WorksheetTabProps {
 interface CapturedRow {
   key: string;
   value: Record<string, unknown>;
+  /** Net weight of a materialized-view row in the folded capture. */
+  weight?: bigint;
   cluster?: {
     partition: WireU64;
     partitionSequence: WireU64;
@@ -57,9 +62,17 @@ function errorText(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
-/** Statements separated by `;` outside quotes; running-cluster DDL becomes one migration each. */
-function countStatements(sql: string): number {
-  return sql.split(/;(?=(?:[^']*'[^']*')*[^']*$)/).filter((part) => part.trim() !== '').length;
+/** Hint for committed-read statuses the read path maps from CommittedReadError. */
+function readErrorHint(error: unknown): string {
+  if (!(error instanceof ApiError)) return '';
+  if (error.status === 504) return ' No committed checkpoint satisfied the read before its deadline; retry, or lower the minimum epoch.';
+  if (error.status === 502) return ' A source behind the view could not report how far its upstream has been written.';
+  return '';
+}
+
+function formatCut(cut: ReadCut): string {
+  const takenAt = new Date(Number(cut.taken_at_ms));
+  return `Committed read at epoch ${cut.epoch} · checkpoint ${cut.checkpoint_id} · taken ${Number.isNaN(takenAt.getTime()) ? `${cut.taken_at_ms} ms` : takenAt.toLocaleString()}`;
 }
 
 function isDdlStatement(sql: string): boolean {
@@ -104,12 +117,14 @@ function SubscriptionRowsTable({ rows, caption }: { rows: CapturedRow[]; caption
     [rows],
   );
   const hasClusterMetadata = rows.some((row) => row.cluster !== undefined);
+  const hasWeights = rows.some((row) => row.weight !== undefined && row.weight !== 1n);
   return (
     <table className="meta-table">
       <caption className="sr-only">{caption}</caption>
       <thead>
         <tr>
           {columns.map((column) => <th key={column} scope="col">{column}</th>)}
+          {hasWeights && <th scope="col">Net weight</th>}
           {hasClusterMetadata && <>
             <th scope="col">Partition</th>
             <th scope="col">Partition sequence</th>
@@ -126,6 +141,7 @@ function SubscriptionRowsTable({ rows, caption }: { rows: CapturedRow[]; caption
                 {displayValue(row.value[column])}
               </td>
             ))}
+            {hasWeights && <td className="numeric-cell">{row.weight?.toString() ?? '1'}</td>}
             {hasClusterMetadata && <>
               <td className="numeric-cell">{row.cluster?.partition ?? '—'}</td>
               <td className="numeric-cell">{row.cluster?.partitionSequence ?? '—'}</td>
@@ -148,6 +164,9 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
   const [sqlError, setSqlError] = useState('');
   const [sqlReceipt, setSqlReceipt] = useState<TopologyAdmissionStatus | null>(null);
   const [uncertainOperation, setUncertainOperation] = useState('');
+  const [readLevel, setReadLevel] = useState<ReadLevel | ''>('');
+  const [minEpochInput, setMinEpochInput] = useState('');
+  const [readCut, setReadCut] = useState<ReadCut | null>(null);
 
   const [streams, setStreams] = useState<StreamInfo[]>([]);
   const [materializedViews, setMaterializedViews] = useState<MaterializedViewInfo[]>([]);
@@ -165,23 +184,29 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
   const [streamGeneration, setStreamGeneration] = useState('');
   const [observedPartitions, setObservedPartitions] = useState<string[]>([]);
   const [latestDataEpoch, setLatestDataEpoch] = useState<WireU64 | null>(null);
+  const [evictedViewRows, setEvictedViewRows] = useState(0);
 
   const socketRef = useRef<WebSocket | null>(null);
   const intentionallyClosedRef = useRef(new WeakSet<WebSocket>());
   const terminalSocketsRef = useRef(new WeakSet<WebSocket>());
   const expectedSequenceRef = useRef(0n);
   const seenRowsRef = useRef(new Set<string>());
+  const viewFoldRef = useRef(new ViewRowFold(MAX_SEEN_ROW_KEYS));
   const streamGenerationRef = useRef('');
   const observedPartitionsRef = useRef(new Set<string>());
 
-  const targets = useMemo(
-    () => [
-      ...streams.map((stream) => ({ name: stream.name, kind: 'stream' as const })),
+  // GET /api/v1/streams also lists every materialized view; a name in both is a view.
+  const targets = useMemo(() => {
+    const viewNames = new Set(materializedViews.map((view) => view.name));
+    return [
+      ...streams.filter((stream) => !viewNames.has(stream.name)).map((stream) => ({ name: stream.name, kind: 'stream' as const })),
       ...materializedViews.map((view) => ({ name: view.name, kind: 'materialized view' as const })),
-    ].sort((left, right) => left.name.localeCompare(right.name)),
-    [materializedViews, streams],
-  );
+    ].sort((left, right) => left.name.localeCompare(right.name));
+  }, [materializedViews, streams]);
   const selectedTarget = targets.find((item) => item.name === target);
+  const isViewTarget = selectedTarget?.kind === 'materialized view';
+  // A single-node view subscription always starts from the view's current rows.
+  const isLocalViewTarget = isViewTarget && runtimeMode === 'single';
 
   const refreshTargets = useCallback(async () => {
     setTargetError('');
@@ -243,16 +268,24 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
     setSqlTruncated(false);
     setSqlReceipt(null);
     setUncertainOperation('');
+    setReadCut(null);
+    const statements = splitSqlStatements(sqlText);
     try {
-      const result = await api.executeSql(sqlText);
+      const minEpoch = readLevel === 'latest' ? undefined : normalizeU64Input(minEpochInput);
+      const result = await api.executeSql(sqlText, {
+        ...(readLevel ? { read_level: readLevel } : {}),
+        ...(minEpoch === undefined ? {} : { min_epoch: minEpoch }),
+      });
       setSqlTruncated(Boolean(result.truncated));
+      setReadCut(result.read_cut ?? null);
       if (result.topology_operation) {
         // HTTP 202: admitted as a cluster topology migration, not yet applied.
-        trackOperation({ operation_id: result.topology_operation.operation_id, origin: 'sql', statements: [sqlText.trim()] });
+        trackOperation({ operation_id: result.topology_operation.operation_id, origin: 'sql', statements });
         setSqlReceipt(result.topology_operation);
-        setSqlMessage(countStatements(sqlText) > 1
-          ? `${result.result_type}${result.object_name ? ` ${result.object_name}` : ''} admitted. Each statement in a running cluster becomes its own migration; this receipt is for the last one. Use the Topology tab to apply several statements atomically.`
-          : `${result.result_type}${result.object_name ? ` ${result.object_name}` : ''} admitted as an asynchronous topology migration.`);
+        const admitted = `${result.result_type}${result.object_name ? ` ${result.object_name}` : ''}`;
+        setSqlMessage(statements.length > 1
+          ? `${admitted} admitted as one atomic topology migration of ${statements.length} statements: they apply together at one checkpoint cut, or not at all.`
+          : `${admitted} admitted as an asynchronous topology migration.`);
         return;
       }
       if (result.data) {
@@ -267,10 +300,10 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
         await refreshTargets();
       }
     } catch (error) {
-      setSqlError(errorText(error, 'SQL execution failed.'));
+      setSqlError(`${errorText(error, 'SQL execution failed.')}${readErrorHint(error)}`);
       if (error instanceof ApiError && error.operationId) {
         // Uncertain outcome: the migration may have been admitted under this identity.
-        trackOperation({ operation_id: error.operationId, origin: 'sql', statements: [sqlText.trim()] });
+        trackOperation({ operation_id: error.operationId, origin: 'sql', statements });
         setUncertainOperation(error.operationId);
       }
     } finally {
@@ -283,6 +316,10 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
     expectedSequenceRef.current = 0n;
     setSubscriptionMessage('');
     setSubscriptionStatus('connecting');
+    // Every view (re)connect starts with the view's rows again, so the fold restarts.
+    viewFoldRef.current = new ViewRowFold(MAX_SEEN_ROW_KEYS);
+    setEvictedViewRows(0);
+    if (isViewTarget) setCapturedRows([]);
     if (!preserveCapture) {
       seenRowsRef.current.clear();
       streamGenerationRef.current = '';
@@ -319,13 +356,19 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
       if (socketRef.current !== socket) return;
       setSubscriptionStatus('live');
       setSubscriptionMessage(
-        runtimeMode === 'cluster'
-          ? (epoch === undefined
-              ? 'Attached at the current committed tail. Rows become visible after later whole-cluster checkpoint commits.'
-              : `Replaying the durable committed suffix strictly after epoch ${epoch}, then following later checkpoint commits.`)
-          : (epoch === undefined
-              ? 'Attached at the live tail. Rows sequenced after attachment will be shown.'
-              : `Replaying entries strictly after retained barrier epoch ${epoch}, then following live output.`),
+        isViewTarget
+          ? runtimeMode === 'cluster'
+            ? (epoch === undefined
+                ? 'Attached at the newest committed checkpoint: the view’s rows there, then its change at each later commit.'
+                : `Reading the view’s rows at committed epoch ${epoch}, then its change at each later commit.`)
+            : 'Attached: the view’s current rows, then each change as it is applied.'
+          : runtimeMode === 'cluster'
+            ? (epoch === undefined
+                ? 'Attached at the current committed tail. Rows become visible after later whole-cluster checkpoint commits.'
+                : `Replaying the durable committed suffix strictly after epoch ${epoch}, then following later checkpoint commits.`)
+            : (epoch === undefined
+                ? 'Attached at the live tail. Rows sequenced after attachment will be shown.'
+                : `Replaying entries strictly after retained barrier epoch ${epoch}, then following live output.`),
       );
     };
 
@@ -346,8 +389,8 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
         const generation = frame.type === 'data' || frame.type === 'progress'
           ? frame.stream_generation
           : undefined;
-        if (runtimeMode === 'cluster' && (frame.type === 'data' || frame.type === 'progress') && generation === undefined) {
-          throw new Error('Cluster subscription data/progress frame omitted stream_generation.');
+        if (runtimeMode === 'cluster' && !isViewTarget && (frame.type === 'data' || frame.type === 'progress') && generation === undefined) {
+          throw new Error('Cluster stream data/progress frame omitted stream_generation.');
         }
         if (generation !== undefined) {
           if (streamGenerationRef.current && streamGenerationRef.current !== generation) {
@@ -357,6 +400,19 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
             streamGenerationRef.current = generation;
             setStreamGeneration(generation);
           }
+        }
+
+        if (frame.type === 'data' && isViewTarget) {
+          if (runtimeMode === 'cluster' && !isClusterViewDataFrame(frame)) {
+            throw new Error('Cluster view data frame omitted committed_epoch and snapshot.');
+          }
+          if (isClusterViewDataFrame(frame)) setLatestDataEpoch(frame.committed_epoch);
+          const fold = viewFoldRef.current;
+          fold.apply(frame.data);
+          setReceivedRows((count) => count + BigInt(frame.data.length));
+          setEvictedViewRows(fold.evicted);
+          setCapturedRows(fold.entries().slice(-MAX_CAPTURED_ROWS));
+          return;
         }
 
         if (frame.type === 'data') {
@@ -445,17 +501,16 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
       setSubscriptionStatus('interrupted');
       setSubscriptionMessage(
         runtimeMode === 'cluster'
-          ? 'Connection closed without a terminal server frame. The browser cannot expose the upgrade response; check auth, keyed-aggregate admission, checkpoint history/retention, backend availability, readiness, and server logs.'
+          ? `Connection closed without a terminal server frame. The browser cannot expose the upgrade response; check auth, ${isViewTarget ? 'that checkpointing is enabled and the requested epoch is still retained' : 'keyed-aggregate admission, checkpoint history/retention'}, backend availability, readiness, and server logs.`
           : 'Connection closed without a terminal server frame. The browser cannot expose the upgrade status; check auth, target existence, replay retention, readiness, and server logs.',
       );
     };
-  }, [closeSocket, runtimeMode, target]);
+  }, [closeSocket, isViewTarget, runtimeMode, target]);
 
   const startSubscription = () => {
     if (!target || runtimeMode === 'checking' || runtimeMode === 'unknown') return;
-    if (runtimeMode === 'cluster' && selectedTarget?.kind !== 'stream') return;
     try {
-      const epoch = normalizeU64Input(asOfInput);
+      const epoch = isLocalViewTarget ? undefined : normalizeU64Input(asOfInput);
       openSubscription(epoch, false);
     } catch (error) {
       setSubscriptionStatus('error');
@@ -482,8 +537,10 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
   };
 
   const activeSubscription = subscriptionStatus === 'connecting' || subscriptionStatus === 'live';
-  const canSubscribe = Boolean(target)
-    && (runtimeMode === 'single' || (runtimeMode === 'cluster' && selectedTarget?.kind === 'stream'));
+  const canSubscribe = Boolean(target) && (runtimeMode === 'single' || runtimeMode === 'cluster');
+  // A folded view capture is the view's current rows; clearing it mid-subscription would leave bare changes.
+  const canClearCapture = !(isViewTarget && activeSubscription);
+  const canResumeAfterProgress = !isLocalViewTarget;
 
   return (
     <div className="tab-page" aria-labelledby="worksheet-title">
@@ -536,6 +593,44 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
           />
         </div>
 
+        <div className="subscription-form">
+          <div className="field-group">
+            <label htmlFor="sql-read-level">Read level</label>
+            <select
+              id="sql-read-level"
+              className="input-field"
+              value={readLevel}
+              onChange={(event) => setReadLevel(event.target.value as ReadLevel | '')}
+              aria-describedby="sql-read-level-help"
+            >
+              <option value="">Server default ({runtimeMode === 'cluster' ? 'committed' : 'latest'})</option>
+              <option value="latest" disabled={runtimeMode === 'cluster'}>Latest{runtimeMode === 'cluster' ? ' · refused on a cluster node' : ''}</option>
+              <option value="committed">Committed checkpoint</option>
+              <option value="recent">Recent (waits for Kafka upstream)</option>
+            </select>
+            <span id="sql-read-level-help" className="field-help">
+              Applies to a single SELECT. Committed and recent reads scan only materialized views at one committed checkpoint; recent also waits until that checkpoint holds everything already written to the views’ Kafka sources.
+            </span>
+          </div>
+          <div className="field-group">
+            <label htmlFor="sql-min-epoch">Minimum epoch <span className="optional-label">committed reads</span></label>
+            <input
+              id="sql-min-epoch"
+              className="input-field"
+              inputMode="numeric"
+              pattern="[0-9]*"
+              value={minEpochInput}
+              onChange={(event) => setMinEpochInput(event.target.value)}
+              placeholder="Newest committed checkpoint"
+              disabled={readLevel === 'latest' || (readLevel === '' && runtimeMode !== 'cluster')}
+              aria-describedby="sql-min-epoch-help"
+            />
+            <span id="sql-min-epoch-help" className="field-help">
+              Waits up to 30 seconds for a checkpoint at or after this epoch, for example one an earlier read returned.
+            </span>
+          </div>
+        </div>
+
         <div className="editor-actions">
           <button className="btn btn-primary" onClick={() => void executeSql()} disabled={sqlLoading || !sqlText.trim()} type="button">
             {sqlLoading ? <RefreshCw size={14} className="animate-spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
@@ -570,6 +665,7 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
             <span>SQL result</span>
             {sqlResult && <span>{sqlResult.length} row{sqlResult.length === 1 ? '' : 's'}{sqlTruncated ? ' · truncated' : ''}</span>}
           </div>
+          {readCut && <p className="protocol-note">{formatCut(readCut)}</p>}
           <div className="results-table-container">
             {sqlLoading ? (
               <div className="empty-state"><RefreshCw size={24} className="animate-spin" aria-hidden="true" /><span>Executing statement…</span></div>
@@ -598,7 +694,7 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
         {runtimeMode === 'cluster' && (
           <div className="notice notice-info" role="status">
             <CheckCircle size={16} aria-hidden="true" />
-            <span>Cluster subscriptions deliver checkpoint-committed output from any gateway. The initial release admits only named, non-windowed managed keyed aggregate streams; other stream shapes and materialized views fail closed.</span>
+            <span>Cluster subscriptions deliver checkpoint-committed output from any gateway. A materialized view delivers its rows at one committed checkpoint, then its change at each later commit. Streams are admitted only as named, non-windowed managed keyed aggregates; other stream shapes fail closed.</span>
           </div>
         )}
         {runtimeMode === 'unknown' && (
@@ -613,14 +709,9 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
             <label htmlFor="subscription-target">Target</label>
             <select id="subscription-target" className="input-field" value={target} onChange={(event) => setTarget(event.target.value)} disabled={activeSubscription}>
               <option value="">Select a stream or materialized view</option>
-              {targets.map((item) => {
-                const unavailable = runtimeMode === 'cluster' && item.kind === 'materialized view';
-                return (
-                  <option key={`${item.kind}:${item.name}`} value={item.name} disabled={unavailable}>
-                    {item.name} · {item.kind}{unavailable ? ' · unavailable in cluster' : ''}
-                  </option>
-                );
-              })}
+              {targets.map((item) => (
+                <option key={`${item.kind}:${item.name}`} value={item.name}>{item.name} · {item.kind}</option>
+              ))}
             </select>
           </div>
           <div className="field-group">
@@ -630,16 +721,20 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
               className="input-field"
               inputMode="numeric"
               pattern="[0-9]*"
-              value={asOfInput}
+              value={isLocalViewTarget ? '' : asOfInput}
               onChange={(event) => setAsOfInput(event.target.value)}
-              placeholder="Live tail when empty"
-              disabled={activeSubscription}
+              placeholder={isViewTarget ? 'Newest committed checkpoint when empty' : 'Live tail when empty'}
+              disabled={activeSubscription || isLocalViewTarget}
               aria-describedby="subscription-epoch-help"
             />
             <span id="subscription-epoch-help" className="field-help">
-              {runtimeMode === 'cluster'
-                ? 'Replays from every partition’s exclusive frontier after a retained committed epoch. History is durable in verified checkpoint segments, but byte-bounded and may be pruned.'
-                : 'Replays strictly after a retained committed barrier; local history is in memory and is not durable across restart.'}
+              {isLocalViewTarget
+                ? 'A single-node view subscription always starts from the view’s current rows; the server refuses AS OF for it.'
+                : isViewTarget
+                  ? 'Reads the view’s rows at this retained committed epoch, then its later changes. Checkpoint cleanup may have retired an old epoch.'
+                  : runtimeMode === 'cluster'
+                    ? 'Replays from every partition’s exclusive frontier after a retained committed epoch. History is durable in verified checkpoint segments, but byte-bounded and may be pruned.'
+                    : 'Replays strictly after a retained committed barrier; local history is in memory and is not durable across restart.'}
             </span>
           </div>
         </div>
@@ -649,17 +744,22 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
             <button className="btn btn-danger" type="button" onClick={stopSubscription}><CircleStop size={14} aria-hidden="true" /> Stop subscription</button>
           ) : (
             <button className="btn btn-primary" type="button" onClick={startSubscription} disabled={!canSubscribe}>
-              <Radio size={14} aria-hidden="true" /> {asOfInput.trim() ? 'Replay and follow' : 'Attach live tail'}
+              <Radio size={14} aria-hidden="true" /> {isViewTarget ? 'Subscribe to view' : asOfInput.trim() ? 'Replay and follow' : 'Attach live tail'}
             </button>
           )}
-          {(subscriptionStatus === 'interrupted' || subscriptionStatus === 'gap') && progress && (
+          {(subscriptionStatus === 'interrupted' || subscriptionStatus === 'gap') && progress && canResumeAfterProgress && (
             <button className="btn btn-secondary" type="button" onClick={resumeAfterProgress}>
-              <RotateCcw size={14} aria-hidden="true" /> Resume after epoch {progress.epoch}
+              <RotateCcw size={14} aria-hidden="true" /> {isViewTarget ? `Reread at epoch ${progress.epoch}` : `Resume after epoch ${progress.epoch}`}
             </button>
           )}
-          {subscriptionStatus === 'interrupted' && !progress && (
-            <button className="btn btn-secondary" type="button" onClick={reconnectAtTail} title="This can miss rows emitted while disconnected">
-              <RotateCcw size={14} aria-hidden="true" /> Reattach at live tail
+          {(subscriptionStatus === 'interrupted' || (isLocalViewTarget && subscriptionStatus === 'gap')) && (!progress || !canResumeAfterProgress) && (
+            <button
+              className="btn btn-secondary"
+              type="button"
+              onClick={reconnectAtTail}
+              title={isViewTarget ? 'Starts again from the view’s current rows' : 'This can miss rows emitted while disconnected'}
+            >
+              <RotateCcw size={14} aria-hidden="true" /> {isViewTarget ? 'Resubscribe to view' : 'Reattach at live tail'}
             </button>
           )}
         </div>
@@ -684,13 +784,14 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
             </span>
             <div className="result-metadata">
               <span>{receivedRows.toString()} received</span>
-              <span>{capturedRows.length} retained locally</span>
+              <span>{capturedRows.length} {isViewTarget ? 'view rows shown' : 'retained locally'}</span>
+              {evictedViewRows > 0 && <span>{evictedViewRows} oldest view rows evicted</span>}
               {replayDuplicates > 0n && <span>{replayDuplicates.toString()} replay duplicate{replayDuplicates === 1n ? '' : 's'} suppressed</span>}
               {progress && <span>committed epoch {progress.epoch} · checkpoint {progress.checkpoint_id}</span>}
               {latestDataEpoch && <span>latest data epoch {latestDataEpoch}</span>}
               {observedPartitions.length > 0 && <span>{observedPartitions.length} partition{observedPartitions.length === 1 ? '' : 's'} observed</span>}
               {streamGeneration && <span title={streamGeneration}>generation {streamGeneration.slice(0, 12)}…</span>}
-              <button className="icon-button" type="button" onClick={clearCapture} aria-label="Clear captured subscription rows" title="Clear captured rows">
+              <button className="icon-button" type="button" onClick={clearCapture} disabled={!canClearCapture} aria-label="Clear captured subscription rows" title={canClearCapture ? 'Clear captured rows' : 'A view capture is its current rows; stop the subscription to clear it'}>
                 <Trash2 size={15} aria-hidden="true" />
               </button>
             </div>
@@ -703,7 +804,7 @@ export default function WorksheetTab({ onCatalogChanged }: WorksheetTabProps) {
         </div>
 
         <p className="protocol-note">
-          The server sends protocol pings and the browser answers automatically. The console never sends application text or binary messages because LaminarDB 0.30 treats them as <code>unsupported_client_message</code> and closes the session. Cluster ordering is contiguous only within a partition; the gateway’s interleaving is not a global, arrival, event-time, or SQL order.
+          The server sends protocol pings and the browser answers automatically. The console never sends application text or binary messages because LaminarDB treats them as <code>unsupported_client_message</code> and closes the session. Cluster stream ordering is contiguous only within a partition; the gateway’s interleaving is not a global, arrival, event-time, or SQL order. A view capture is folded by each row’s <code>__weight</code> into the view’s current rows.
         </p>
       </section>
     </div>

@@ -114,11 +114,36 @@ export interface SqlResponse {
   rows_affected?: WireU64;
   data?: Record<string, unknown>[];
   truncated?: boolean;
+  /** The committed checkpoint a committed or recent query read. */
+  read_cut?: ReadCut;
   /**
-   * Running-cluster SOURCE/STREAM/SINK DDL is admitted as an asynchronous
-   * topology migration (HTTP 202). The receipt is not a completed change.
+   * Running-cluster SOURCE/STREAM/MATERIALIZED VIEW/SINK DDL is admitted as an
+   * asynchronous topology migration (HTTP 202). The receipt is not a completed
+   * change; a multi-statement script is one atomic migration.
    */
   topology_operation?: TopologyAdmissionStatus;
+}
+
+/**
+ * How a query reads materialized views. `latest` is the single-node default
+ * and is refused on a cluster node, where `committed` is the default; `recent`
+ * waits for a checkpoint holding everything already written to the views'
+ * Kafka sources.
+ */
+export type ReadLevel = 'latest' | 'committed' | 'recent';
+
+export interface SqlReadOptions {
+  /** Omitted: the server's default for its mode. */
+  read_level?: ReadLevel;
+  /** Earliest epoch a committed or recent read may observe. */
+  min_epoch?: WireU64;
+}
+
+/** Epoch, checkpoint and capture time (Unix ms) of a committed read (CutResponse). */
+export interface ReadCut {
+  epoch: WireU64;
+  checkpoint_id: WireU64;
+  taken_at_ms: WireU64;
 }
 
 // ---------------------------------------------------------------------------
@@ -131,8 +156,8 @@ export interface CatalogManifestRef {
   entry_count: number;
 }
 
-/** Explicitly adopted legacy inventory; always topology version 1. */
-export interface LegacyTopologyBaseline {
+/** Identity of the sealed bootstrap inventory; always topology version 1. */
+export interface TopologyBaseline {
   protocol_version: number;
   topology_version: WireU64;
   manifest: CatalogManifestRef;
@@ -154,8 +179,7 @@ export interface TopologyCommit {
 
 export type TopologyCatalogState =
   | { state: 'uninitialized' }
-  | { state: 'legacy_sealed'; manifest: CatalogManifestRef }
-  | { state: 'versioned'; baseline: LegacyTopologyBaseline; committed: TopologyCommit | null };
+  | { state: 'versioned'; baseline: TopologyBaseline; committed: TopologyCommit | null };
 
 /** GET /api/v1/cluster/topology. Activation evidence is for the answering process only. */
 export interface ClusterTopologyStatus {
@@ -237,13 +261,6 @@ export interface ClusterTopologyRequest {
   operation_id: string;
   expected_parent_version: WireU64;
   statements: string[];
-}
-
-export interface ClusterTopologyAdoptionRequest {
-  operation_id: string;
-  expected_manifest: CatalogManifestRef;
-  expected_deployment_id: string;
-  coordinated_upgrade_complete: boolean;
 }
 
 export type CheckpointFailureDisposition = 'retryable' | 'requires_recovery';
@@ -345,6 +362,49 @@ export interface AssignmentDrainTransition {
   predecessor: CheckpointAssignmentFence;
   target: CheckpointAssignmentFence;
   leader: LeaderProof;
+}
+
+/**
+ * GET /api/v1/cluster/vnodes/load: how keyed operator state spreads over
+ * vnodes, as the answering node sees it. `live` is that node's own state at
+ * its last sample; `committed_frames` covers every participant at the newest
+ * committed checkpoint.
+ */
+export interface VnodeLoadReport {
+  node_id: WireU64;
+  /** Age of the node's last live sample (taken every 32 cycles); null before the first. */
+  live_sample_age_ms: WireU64 | null;
+  /** Checkpoint the frame sizes come from; null before the first commit. */
+  committed: { checkpoint_id: WireU64; epoch: WireU64 } | null;
+  /** Operators in name order; `owner$stageN` and `<view>::view` name internal operators. */
+  operators: OperatorVnodeLoad[];
+}
+
+export interface OperatorVnodeLoad {
+  operator: string;
+  /** Vnodes with live state on the answering node or a committed frame, ascending. */
+  vnodes: VnodeLoadEntry[];
+}
+
+export interface VnodeLoadEntry {
+  vnode: number;
+  live: LiveVnodeLoad | null;
+  committed_frames: CommittedVnodeFrame[];
+}
+
+export interface LiveVnodeLoad {
+  /** Accounted state bytes, a lower-bound charge. */
+  state_bytes: WireU64;
+  /** Groups; a window key counts once per open window or session. */
+  groups: WireU64;
+  /** Input rows applied since the operator was built on this node; a global aggregate counts none. */
+  applied_rows: WireU64;
+}
+
+export interface CommittedVnodeFrame {
+  /** Node that wrote the frame. */
+  participant_id: WireU64;
+  frame_bytes: WireU64;
 }
 
 /** GET /api/v1/cluster/vnodes. Map keys are vnode indices; values are exact node IDs. */
@@ -756,6 +816,46 @@ function nullableU64(value: unknown, context: string): WireU64 | null {
   return value === null || value === undefined ? null : wireU64(value, context);
 }
 
+export function normalizeVnodeLoad(value: unknown): VnodeLoadReport {
+  const report = asRecord(value, 'vnode load response');
+  const committed = report.committed === null || report.committed === undefined
+    ? null
+    : asRecord(report.committed, 'vnode load response.committed');
+  return {
+    node_id: wireU64(report.node_id, 'vnode load response.node_id'),
+    live_sample_age_ms: nullableU64(report.live_sample_age_ms, 'vnode load response.live_sample_age_ms'),
+    committed: committed && {
+      checkpoint_id: wireU64(committed.checkpoint_id, 'vnode load committed.checkpoint_id'),
+      epoch: wireU64(committed.epoch, 'vnode load committed.epoch'),
+    },
+    operators: asArray(report.operators, 'vnode load response.operators').map((value) => {
+      const operator = asRecord(value, 'vnode load operator');
+      return {
+        operator: textValue(operator.operator, 'vnode load operator.operator'),
+        vnodes: asArray(operator.vnodes, 'vnode load operator.vnodes').map((value) => {
+          const entry = asRecord(value, 'vnode load entry');
+          const live = entry.live === null || entry.live === undefined ? null : asRecord(entry.live, 'vnode load entry.live');
+          return {
+            vnode: integerInRange(entry.vnode, 0, 4_294_967_295, 'vnode load entry.vnode'),
+            live: live && {
+              state_bytes: wireU64(live.state_bytes, 'vnode load live.state_bytes'),
+              groups: wireU64(live.groups, 'vnode load live.groups'),
+              applied_rows: wireU64(live.applied_rows, 'vnode load live.applied_rows'),
+            },
+            committed_frames: asArray(entry.committed_frames, 'vnode load entry.committed_frames').map((value) => {
+              const frame = asRecord(value, 'vnode load committed frame');
+              return {
+                participant_id: wireU64(frame.participant_id, 'vnode load committed frame.participant_id'),
+                frame_bytes: wireU64(frame.frame_bytes, 'vnode load committed frame.frame_bytes'),
+              };
+            }),
+          };
+        }),
+      };
+    }),
+  };
+}
+
 function normalizeManifest(value: unknown, context: string): CatalogManifestRef {
   const manifest = asRecord(value, context);
   return {
@@ -766,7 +866,7 @@ function normalizeManifest(value: unknown, context: string): CatalogManifestRef 
   };
 }
 
-function normalizeBaseline(value: unknown): LegacyTopologyBaseline {
+function normalizeBaseline(value: unknown): TopologyBaseline {
   const baseline = asRecord(value, 'topology baseline');
   return {
     protocol_version: integerInRange(baseline.protocol_version, 0, 65_535, 'topology baseline.protocol_version'),
@@ -793,11 +893,8 @@ function normalizeTopologyCommit(value: unknown): TopologyCommit {
 
 function normalizeCatalogState(value: unknown): TopologyCatalogState {
   const catalog = asRecord(value, 'topology catalog');
-  const state = enumValue(catalog.state, ['uninitialized', 'legacy_sealed', 'versioned'] as const, 'topology catalog.state');
+  const state = enumValue(catalog.state, ['uninitialized', 'versioned'] as const, 'topology catalog.state');
   if (state === 'uninitialized') return { state };
-  if (state === 'legacy_sealed') {
-    return { state, manifest: normalizeManifest(catalog.manifest, 'topology catalog.manifest') };
-  }
   return {
     state,
     baseline: normalizeBaseline(catalog.baseline),
@@ -921,8 +1018,14 @@ function u64Literal(value: WireU64, context: string): string {
   return wireU64(value, context);
 }
 
-function manifestJson(manifest: CatalogManifestRef): string {
-  return `{"version":${manifest.version},"sha256":${JSON.stringify(manifest.sha256)},"encoded_len":${u64Literal(manifest.encoded_len, 'manifest.encoded_len')},"entry_count":${manifest.entry_count}}`;
+/** Exact `SqlRequest` body; `min_epoch` stays a lossless u64 literal. */
+export function sqlRequestBody(sql: string, options: SqlReadOptions = {}): string {
+  if (options.min_epoch !== undefined && options.read_level === 'latest') {
+    throw new Error('min_epoch applies only to committed and recent reads.');
+  }
+  const level = options.read_level ? `,"read_level":${JSON.stringify(options.read_level)}` : '';
+  const minEpoch = options.min_epoch !== undefined ? `,"min_epoch":${u64Literal(options.min_epoch, 'min_epoch')}` : '';
+  return `{"sql":${JSON.stringify(sql)}${level}${minEpoch}}`;
 }
 
 /** Exact `ClusterTopologyRequest` body. The engine denies unknown fields. */
@@ -935,12 +1038,6 @@ export function topologyRequestBody(request: ClusterTopologyRequest): string {
 /** Exact `TopologyValidationRequest` body. */
 export function topologyValidationBody(expectedParentVersion: WireU64, statements: string[]): string {
   return `{"expected_parent_version":${u64Literal(expectedParentVersion, 'expected_parent_version')},"statements":${JSON.stringify(statements)}}`;
-}
-
-/** Exact `ClusterTopologyAdoptionRequest` body. */
-export function topologyAdoptionBody(request: ClusterTopologyAdoptionRequest): string {
-  if (!isOperationUuid(request.operation_id)) throw new Error('operation_id must be a non-nil lowercase UUID.');
-  return `{"operation_id":${JSON.stringify(request.operation_id)},"expected_manifest":${manifestJson(request.expected_manifest)},"expected_deployment_id":${JSON.stringify(request.expected_deployment_id)},"coordinated_upgrade_complete":${request.coordinated_upgrade_complete ? 'true' : 'false'}}`;
 }
 
 function normalizeConnectors(value: unknown): ConnectorsResponse {
@@ -1079,6 +1176,11 @@ function normalizeSqlResponse(value: unknown): SqlResponse {
   if (result.truncated !== undefined && typeof result.truncated !== 'boolean') {
     throw new ProtocolError('SQL response.truncated is not a boolean.');
   }
+  // CutResponse is flattened into the response: all three fields or none.
+  const cutFields = [result.epoch, result.checkpoint_id, result.taken_at_ms];
+  if (cutFields.some((field) => field !== undefined) && cutFields.some((field) => field === undefined)) {
+    throw new ProtocolError('SQL response carries a partial committed read cut.');
+  }
   return {
     result_type: resultType,
     ...(typeof result.object_name === 'string' ? { object_name: result.object_name } : {}),
@@ -1087,6 +1189,15 @@ function normalizeSqlResponse(value: unknown): SqlResponse {
       : {}),
     ...(data === undefined ? {} : { data }),
     ...(result.truncated === true ? { truncated: true } : {}),
+    ...(result.epoch === undefined
+      ? {}
+      : {
+        read_cut: {
+          epoch: wireU64(result.epoch, 'SQL response.epoch'),
+          checkpoint_id: wireU64(result.checkpoint_id, 'SQL response.checkpoint_id'),
+          taken_at_ms: wireU64(result.taken_at_ms, 'SQL response.taken_at_ms'),
+        },
+      }),
     ...(result.topology_operation === undefined || result.topology_operation === null
       ? {}
       : { topology_operation: normalizeTopologyOperation(result.topology_operation) }),
@@ -1280,11 +1391,11 @@ export const api = {
       .map(normalizeProcessFunction);
   },
 
-  async executeSql(sql: string): Promise<SqlResponse> {
+  async executeSql(sql: string, options?: SqlReadOptions): Promise<SqlResponse> {
     const value = await requestJson<unknown>('/api/v1/sql', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sql }),
+      body: sqlRequestBody(sql, options),
     });
     return normalizeSqlResponse(value);
   },
@@ -1357,6 +1468,10 @@ export const api = {
     return normalizeAssignment(await requestJson<unknown>('/api/v1/cluster/vnodes'));
   },
 
+  async getClusterVnodeLoad(): Promise<VnodeLoadReport> {
+    return normalizeVnodeLoad(await requestJson<unknown>('/api/v1/cluster/vnodes/load'));
+  },
+
   async getClusterLeader(): Promise<LeaderResponse> {
     const raw = asRecord(await requestJson<unknown>('/api/v1/cluster/leader'), 'leader response');
     return {
@@ -1412,14 +1527,6 @@ export const api = {
     return normalizeTopologyOperation(
       await requestJson<unknown>(`/api/v1/cluster/topology/operations/${encodeURIComponent(operationId)}`),
     );
-  },
-
-  async adoptClusterTopology(request: ClusterTopologyAdoptionRequest): Promise<LegacyTopologyBaseline> {
-    return normalizeBaseline(await requestJson<unknown>('/api/v1/cluster/topology/adopt', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: topologyAdoptionBody(request),
-    }));
   },
 
   async stopPipeline(local = false): Promise<PipelineControlResponse> {

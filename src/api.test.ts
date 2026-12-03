@@ -3,10 +3,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError, api, isOperationUuid, newOperationId, normalizeBaseUrl, normalizeTopologyOperation,
-  normalizeTopologyStatus, parseEngineJson, saveConnectionConfig, topologyAdoptionBody,
+  normalizeTopologyStatus, normalizeVnodeLoad, parseEngineJson, saveConnectionConfig, sqlRequestBody,
 } from './api';
 
-const ENGINE_SHA = 'bd8f85e82ac3c23a5c3f4acc3500e20e79e15a56';
+const ENGINE_SHA = '37dec28ffce997b159000a8aaf0a684251cf78a1';
 
 function json(body: string | object, status = 200): Response {
   return new Response(typeof body === 'string' ? body : JSON.stringify(body), {
@@ -234,6 +234,62 @@ describe(`LaminarDB HTTP contract at ${ENGINE_SHA}`, () => {
     expect((result.topology_operation?.raw.admitted_by as { owner: { node_id: string } }).owner.node_id).toBe('9007199254740993');
   });
 
+  it('sends read levels with a lossless min_epoch and parses the committed read cut', async () => {
+    expect(sqlRequestBody('SELECT 1')).toBe('{"sql":"SELECT 1"}');
+    expect(sqlRequestBody('SELECT 1', { read_level: 'recent', min_epoch: '18446744073709551615' }))
+      .toBe('{"sql":"SELECT 1","read_level":"recent","min_epoch":18446744073709551615}');
+    expect(() => sqlRequestBody('SELECT 1', { read_level: 'latest', min_epoch: '3' })).toThrow(/committed/);
+
+    saveConnectionConfig('http://localhost:8080', 'secret');
+    const bodies: string[] = [];
+    // Captured from a 0.45.0 single-node server: the cut is flattened as bare numbers.
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(String(init?.body));
+      return json('{"result_type":"query","data":[{"rows_seen":"2549","last_seq":"2548"}],"epoch":100,"checkpoint_id":100,"taken_at_ms":1796251161780}');
+    }));
+    const committed = await api.executeSql('SELECT * FROM tick_totals', { read_level: 'committed' });
+    expect(bodies[0]).toBe('{"sql":"SELECT * FROM tick_totals","read_level":"committed"}');
+    expect(committed.read_cut).toEqual({ epoch: '100', checkpoint_id: '100', taken_at_ms: '1796251161780' });
+    expect(committed.data).toEqual([{ rows_seen: '2549', last_seq: '2548' }]);
+
+    vi.stubGlobal('fetch', vi.fn(async () => json('{"result_type":"query","data":[],"epoch":7}')));
+    await expect(api.executeSql('SELECT 1')).rejects.toThrow(/partial committed read cut/);
+
+    vi.stubGlobal('fetch', vi.fn(async () => json({
+      error: '[LDB-8003] Committed read: epoch 99999999 has not committed; the newest is 106',
+    }, 504)));
+    await expect(api.executeSql('SELECT 1', { read_level: 'committed', min_epoch: '99999999' }))
+      .rejects.toMatchObject({ status: 504 });
+  });
+
+  it('normalizes the vnode load report, including the empty report before a sample or commit', () => {
+    // The engine's own fixture: test_cluster_vnode_load_names_the_node_before_a_sample_or_a_commit.
+    expect(normalizeVnodeLoad({ node_id: 52, live_sample_age_ms: null, committed: null, operators: [] }))
+      .toEqual({ node_id: '52', live_sample_age_ms: null, committed: null, operators: [] });
+    // Shape of vnode_load.rs tests::report_merges_live_samples_with_committed_frames.
+    const report = normalizeVnodeLoad(parseEngineJson(`{
+      "node_id": 18446744073709551615, "live_sample_age_ms": 120,
+      "committed": {"checkpoint_id": 7, "epoch": 7},
+      "operators": [
+        {"operator": "agg", "vnodes": [
+          {"vnode": 2, "live": null, "committed_frames": [{"participant_id": 2, "frame_bytes": 80}]},
+          {"vnode": 5, "live": {"state_bytes": 300, "groups": 2, "applied_rows": 9},
+           "committed_frames": [{"participant_id": 1, "frame_bytes": 120}]}
+        ]},
+        {"operator": "view", "vnodes": [{"vnode": 1, "live": null, "committed_frames": [{"participant_id": 1, "frame_bytes": 40}]}]}
+      ]
+    }`));
+    expect(report.node_id).toBe('18446744073709551615');
+    expect(report.committed).toEqual({ checkpoint_id: '7', epoch: '7' });
+    expect(report.operators[0].vnodes[1]).toEqual({
+      vnode: 5,
+      live: { state_bytes: '300', groups: '2', applied_rows: '9' },
+      committed_frames: [{ participant_id: '1', frame_bytes: '120' }],
+    });
+    expect(() => normalizeVnodeLoad({ node_id: 1, live_sample_age_ms: null, committed: null, operators: [{ operator: 'agg', vnodes: [{ vnode: -1, live: null, committed_frames: [] }] }] }))
+      .toThrow(/vnode/);
+  });
+
   it('normalizes every admission phase, including aborted reasons, commits and Release', () => {
     for (const phase of ['planned', 'preparing', 'quiescing', 'cut_prepared', 'committed', 'activating', 'active']) {
       expect(normalizeTopologyOperation({
@@ -275,14 +331,20 @@ describe(`LaminarDB HTTP contract at ${ENGINE_SHA}`, () => {
   it('normalizes cluster topology status across catalog states', () => {
     const manifest = { version: 1, sha256: 'bb', encoded_len: 900, entry_count: 4 };
     expect(normalizeTopologyStatus({
-      catalog: { state: 'legacy_sealed', manifest },
+      catalog: { state: 'uninitialized' },
       committed_version: null, locally_active_version: null, live_migration: null,
       journal: { retained: 0, capacity: 64 },
     })).toEqual({
-      catalog: { state: 'legacy_sealed', manifest: { version: 1, sha256: 'bb', encoded_len: '900', entry_count: 4 } },
+      catalog: { state: 'uninitialized' },
       committed_version: null, locally_active_version: null, live_migration: null,
       journal: { retained: 0, capacity: 64 },
     });
+    // 0.45 removed adoption: a legacy-sealed catalog is no longer a wire state.
+    expect(() => normalizeTopologyStatus({
+      catalog: { state: 'legacy_sealed', manifest },
+      committed_version: null, locally_active_version: null, live_migration: null,
+      journal: { retained: 0, capacity: 64 },
+    })).toThrow(/catalog\.state/);
     const versioned = normalizeTopologyStatus({
       catalog: {
         state: 'versioned',
@@ -294,7 +356,11 @@ describe(`LaminarDB HTTP contract at ${ENGINE_SHA}`, () => {
       committed_version: 1, locally_active_version: 1, live_migration: 2,
       journal: { retained: 3, capacity: 64 },
     });
-    expect(versioned.catalog).toMatchObject({ state: 'versioned', committed: null });
+    expect(versioned.catalog).toMatchObject({
+      state: 'versioned',
+      baseline: { topology_version: '1', manifest: { encoded_len: '900' }, authority_sequence: '3' },
+      committed: null,
+    });
     expect(versioned.live_migration).toBe('2');
   });
 
@@ -315,12 +381,6 @@ describe(`LaminarDB HTTP contract at ${ENGINE_SHA}`, () => {
     });
     expect(bodies[0]).toBe('{"operation_id":"6f1c2c1e-6c2a-4e55-9d9f-0f1d3a2b4c5d","expected_parent_version":9007199254740993,"statements":["CREATE STREAM s AS SELECT \'x\'"]}');
     expect(Object.keys(JSON.parse(bodies[0]))).toEqual(['operation_id', 'expected_parent_version', 'statements']);
-    expect(topologyAdoptionBody({
-      operation_id: '6f1c2c1e-6c2a-4e55-9d9f-0f1d3a2b4c5d',
-      expected_manifest: { version: 1, sha256: 'bb', encoded_len: '900', entry_count: 4 },
-      expected_deployment_id: '2d3c4b5a-6f7e-4d8c-9b0a-1e2f3a4b5c6d',
-      coordinated_upgrade_complete: true,
-    })).toBe('{"operation_id":"6f1c2c1e-6c2a-4e55-9d9f-0f1d3a2b4c5d","expected_manifest":{"version":1,"sha256":"bb","encoded_len":900,"entry_count":4},"expected_deployment_id":"2d3c4b5a-6f7e-4d8c-9b0a-1e2f3a4b5c6d","coordinated_upgrade_complete":true}');
   });
 
   it('surfaces topology error codes and the uncertain operation identity from the message', async () => {

@@ -9,9 +9,11 @@ import {
   CDC_CONNECTORS, MODE_KEYS, TARGET_KEYS, isChangeFeedSource, parseConnectorDdl,
 } from '../connectorDdl';
 import type { ConnectorDdl } from '../connectorDdl';
+import { connectorInstances, fpmlDecodeHealth } from '../connectorInstances';
+import type { InstanceConnector, MetricCount } from '../connectorInstances';
 import {
   M, fetchMetricsSnapshot, formatBytes, formatCompact, formatRate, formatSeconds, hasFamilyPrefix,
-  latestSnapshot, previousSnapshot, rate, rateSeries, samples, value,
+  latestSnapshot, previousSnapshot, rate, rateSeries, samples, value, valueMatching,
 } from '../metrics';
 import type { MetricsSnapshot } from '../metrics';
 import { StatTile } from './charts';
@@ -21,6 +23,12 @@ interface RelationConnector {
   direction: 'source' | 'sink';
   ddl: ConnectorDdl | null;
   error?: string;
+}
+
+const INSTANCE_CONNECTOR_NAMES: Record<InstanceConnector, string> = { rabbitmq: 'RabbitMQ', ibmmq: 'IBM MQ', fix: 'FIX' };
+
+function countText(metric: MetricCount | null): string {
+  return metric ? `${formatCompact(metric.count)} ${metric.label}` : '—';
 }
 
 /** Bounded so a large catalog does not fan out into hundreds of SHOW CREATE calls. */
@@ -153,9 +161,22 @@ export default function ConnectorsTab() {
   const icebergSmall = v(M.icebergSinkSmallFilesWritten);
   const schemaOutcomes = samples(snap, M.schemaResolutionTotal);
   const schemaActive = v(M.schemaResolutionActive);
+  const instances = connectorInstances(snap);
+  const fpmlSources = fpmlDecodeHealth(snap);
+  const sourceWaits = samples(snap, M.sourceQueueWaitSeconds).filter((sample) => sample.value > 0);
+  const intakePauses = samples(snap, M.intakePausedSeconds).filter((sample) => sample.value > 0);
+  /** Lifetime wait counters are normal backpressure; only growth since the last scrape is flagged. */
+  const isGrowing = (name: string, label: string) => (sample: { labels: Record<string, string>; value: number }) => {
+    const before = valueMatching(prev, name, { [label]: sample.labels[label] ?? '' });
+    return before !== undefined && sample.value > before;
+  };
+  const isSourceWaiting = sourceWaits.some(isGrowing(M.sourceQueueWaitSeconds, 'source'));
+  const isIntakePaused = intakePauses.some(isGrowing(M.intakePausedSeconds, 'reason'));
 
-  const anyConnectorFamily = ['laminardb_kafka_', 'laminardb_postgres_', 'laminardb_mongodb_', 'laminardb_iceberg_', 'laminardb_lakehouse_', 'laminardb_delta_', 'laminardb_nats_', 'laminardb_websocket_']
-    .some((prefix) => has(prefix));
+  const anyConnectorFamily = [
+    'laminardb_kafka_', 'laminardb_postgres_', 'laminardb_mongodb_', 'laminardb_iceberg_', 'laminardb_lakehouse_', 'laminardb_delta_',
+    'laminardb_nats_', 'laminardb_websocket_', 'laminardb_rabbitmq_', 'laminardb_ibmmq_', 'laminardb_fix_source_', 'laminardb_fpml_',
+  ].some((prefix) => has(prefix));
 
   return (
     <div className="tab-page" aria-labelledby="connectors-title">
@@ -176,7 +197,7 @@ export default function ConnectorsTab() {
       <div className="notice notice-info" role="note">
         <Info size={16} aria-hidden="true" />
         <span>
-          Connector metric families are process-wide and carry no connector-name label (Kafka reader-lag series are the exception, labelled by <code>source</code>, <code>topic</code> and <code>partition</code>). With several connectors of the same type on one node, only the first instance’s counters are exported. A card appears only after its connector has registered metrics.
+          Kafka, CDC, lakehouse, database, NATS and WebSocket families are process-wide and carry no connector-name label: with several connectors of the same type on one node, only the first instance’s counters are exported. Kafka reader lag, RabbitMQ, IBM MQ, FIX and FpML series are labelled per source or sink. A card appears only after its connector has registered metrics, and the series cover this node only.
         </span>
       </div>
 
@@ -476,13 +497,89 @@ export default function ConnectorsTab() {
         </Group>
       )}
 
+      {/* Per-instance queue and FIX connectors */}
+      {instances.length > 0 && (
+        <div className="glass-card" style={{ padding: 0, overflow: 'hidden' }}>
+          <div className="card-header table-card-header">
+            <span>Message queues and FIX sessions</span>
+            <span className="protocol-note">Counters since each instance started on this node; at-least-once sources settle a message only after a durable checkpoint.</span>
+          </div>
+          <div className="table-scroll" tabIndex={0} role="region" aria-label="Message queues and FIX sessions">
+            <table className="meta-table">
+              <caption className="sr-only">RabbitMQ, IBM MQ and FIX health by source and sink</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Relation</th>
+                  <th scope="col">Connector</th>
+                  <th scope="col">Messages</th>
+                  <th scope="col">Pending</th>
+                  <th scope="col">Needs attention</th>
+                </tr>
+              </thead>
+              <tbody>
+                {instances.map((instance) => (
+                  <tr key={`${instance.connector}-${instance.direction}-${instance.relation}`}>
+                    <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{instance.relation}</td>
+                    <td>
+                      <span className="badge badge-blue">{INSTANCE_CONNECTOR_NAMES[instance.connector]} {instance.direction}</span>
+                      {instance.flags.map((flag) => (
+                        <span key={flag} className={`badge ${flag === 'logged on' ? 'badge-emerald' : 'badge-amber'}`} style={{ marginLeft: 6 }}>{flag}</span>
+                      ))}
+                    </td>
+                    <td>{countText(instance.messages)}</td>
+                    <td>{countText(instance.pending)}</td>
+                    <td>
+                      {instance.incidents.length
+                        ? <span className="badge badge-amber">{instance.incidents.map(countText).join(' · ')}</span>
+                        : '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+      {fpmlSources.length > 0 && (
+        <Group title="FpML decoding" icon={<Layers size={15} aria-hidden="true" />} note="Each document is validated against the FpML schema, its references resolved, then projected by the source’s profile.">
+          {fpmlSources.map((source) => (
+            <StatTile
+              key={source.source}
+              label={source.source}
+              value={`${formatCompact(source.accepted)} documents`}
+              sub={`${formatCompact(source.rows)} rows · ${source.rejected.length ? `rejected ${source.rejected.map((stage) => `${stage.label} ${formatCompact(stage.count)}`).join(', ')}` : 'none rejected'}`}
+              tone={source.rejected.length ? 'warning' : 'default'}
+              icon={<Database size={16} style={{ color: 'hsl(var(--primary))' }} aria-hidden="true" />}
+            />
+          ))}
+        </Group>
+      )}
+
       {/* Admission and schema */}
       <Group title="Source admission & schema resolution" icon={<Plug size={15} aria-hidden="true" />}>
         <StatTile
           label="Source queue reserved"
           value={formatBytes(v(M.sourceQueueReservedBytes))}
-          sub="Connector FIFO byte reservations, bounded by server.source_queue_max_bytes"
+          sub={`${formatCompact(v(M.sourceQueueMessages))} messages queued · bounded by server.source_queue_max_bytes`}
           icon={<Layers size={16} style={{ color: 'hsl(var(--primary))' }} aria-hidden="true" />}
+        />
+        <StatTile
+          label="Source admission waits"
+          value={sourceWaits.length ? `${sourceWaits.length} source${sourceWaits.length === 1 ? '' : 's'}` : 'None'}
+          sub={sourceWaits.length
+            ? `${isSourceWaiting ? 'waiting now · ' : ''}total ${sourceWaits.map((sample) => `${sample.labels.source ?? '?'} ${formatSeconds(sample.value)}`).join(' · ')}`
+            : 'No source has waited for connector FIFO bytes or a slot'}
+          tone={isSourceWaiting ? 'warning' : 'default'}
+          icon={<Plug size={16} style={{ color: 'hsl(var(--text-muted))' }} aria-hidden="true" />}
+        />
+        <StatTile
+          label="Intake held back"
+          value={intakePauses.length ? formatSeconds(intakePauses.reduce((total, sample) => total + sample.value, 0)) : 'Never'}
+          sub={intakePauses.length
+            ? `${isIntakePaused ? 'paused now · ' : ''}total ${intakePauses.map((sample) => `${sample.labels.reason ?? '?'} ${formatSeconds(sample.value)}`).join(' · ')}`
+            : 'Not paused for a fence, output or port backpressure'}
+          tone={isIntakePaused ? 'warning' : 'default'}
+          icon={<ShieldAlert size={16} style={{ color: 'hsl(var(--text-muted))' }} aria-hidden="true" />}
         />
         <StatTile
           label="Schema resolutions"

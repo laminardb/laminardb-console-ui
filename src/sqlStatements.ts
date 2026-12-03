@@ -89,7 +89,31 @@ function hasComment(statement: string): boolean {
   return false;
 }
 
-const MIGRATABLE = /^\s*(CREATE\s+(OR\s+REPLACE\s+)?(SOURCE|STREAM|SINK)\b|DROP\s+(SOURCE|STREAM|SINK)\b)/i;
+/** Statement text after any leading comments, for keyword checks only. */
+function withoutLeadingComments(statement: string): string {
+  let text = statement.trimStart();
+  for (;;) {
+    if (text.startsWith('--')) {
+      const end = text.indexOf('\n');
+      text = end === -1 ? '' : text.slice(end + 1).trimStart();
+    } else if (text.startsWith('/*')) {
+      const end = text.indexOf('*/');
+      text = end === -1 ? '' : text.slice(end + 2).trimStart();
+    } else {
+      return text;
+    }
+  }
+}
+
+// parse_one_change in laminar-db db/topology/catalog_changes.rs.
+const MIGRATABLE = /^(CREATE\s+(OR\s+REPLACE\s+)?(SOURCE|STREAM|SINK)\b|CREATE\s+MATERIALIZED\s+VIEW\b|DROP\s+(SOURCE|STREAM|SINK|MATERIALIZED\s+VIEW)\b)/i;
+const REPLACE_VIEW = /^CREATE\s+OR\s+REPLACE\s+MATERIALIZED\s+VIEW\b/i;
+const VIEW_STATEMENT = /^(CREATE|DROP)\s+MATERIALIZED\s+VIEW\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_.]*)/i;
+
+/** Catalog name of a view statement: unquoted identifiers fold to lowercase. */
+function viewName(identifier: string): string {
+  return identifier.startsWith('"') ? identifier.slice(1, -1).replace(/""/g, '"') : identifier.toLowerCase();
+}
 
 /**
  * Client-side pre-checks mirroring the engine's documented topology limits.
@@ -103,16 +127,29 @@ export function topologyStatementProblems(statements: string[]): string[] {
   }
   const bytes = statements.reduce((total, statement) => total + new TextEncoder().encode(statement).length, 0);
   if (bytes > MAX_TOPOLOGY_STATEMENT_BYTES) problems.push('Statements exceed the 256 KiB request limit.');
+  const droppedViews = new Set<string>();
   statements.forEach((statement, position) => {
     const label = `Statement ${position + 1}`;
-    if (!MIGRATABLE.test(statement)) {
-      problems.push(`${label}: migrations support only CREATE [OR REPLACE] / DROP of SOURCE, STREAM or SINK.`);
+    const text = withoutLeadingComments(statement);
+    const isDrop = /^DROP\b/i.test(text);
+    if (REPLACE_VIEW.test(text)) {
+      problems.push(`${label}: a materialized view cannot be replaced in a migration; drop it in one migration and create it in a later one.`);
+    } else if (!MIGRATABLE.test(text)) {
+      problems.push(`${label}: migrations support only CREATE [OR REPLACE] / DROP of SOURCE, STREAM or SINK, and CREATE / DROP of MATERIALIZED VIEW.`);
     }
-    if (/\bCASCADE\b/i.test(statement) && /^\s*DROP\b/i.test(statement)) {
+    if (isDrop && /\bCASCADE\b/i.test(statement)) {
       problems.push(`${label}: DROP … CASCADE is not supported; drop dependants explicitly first.`);
     }
-    if (/^\s*DROP\b/i.test(statement) && hasComment(statement)) {
+    if (isDrop && hasComment(statement)) {
       problems.push(`${label}: DROP statements must not contain SQL comments.`);
+    }
+    const view = VIEW_STATEMENT.exec(text);
+    if (view) {
+      const name = viewName(view[2]);
+      if (view[1].toUpperCase() === 'DROP') droppedViews.add(name);
+      else if (droppedViews.has(name)) {
+        problems.push(`${label}: materialized view '${name}' cannot be dropped and recreated in one migration; create it in a later one.`);
+      }
     }
   });
   return problems;

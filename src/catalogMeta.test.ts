@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  buildRelationSql, connectorIdentifier, editableConfigKeys, EMIT_OPTIONS, isNativeProtocol,
+  buildRelationSql, connectorIdentifier, connectorNotes, editableConfigKeys, sinkFormatOptions, EMIT_OPTIONS, isNativeProtocol,
   PERIODIC_EMIT_VALUE, sourceColumnPolicy, sourceFormatOptions, sqlStringLiteral, validateKeyColumns, validateRelationName,
+  validateViewFreshness, validateViewRetention,
 } from './catalogMeta';
 import type { ConnectorInfo, SchemaCapabilities } from './api';
 
@@ -10,7 +11,7 @@ const NATIVE: SchemaCapabilities = {
   query_derived: false, bounded_sampling: false, preparation: 'none',
 };
 
-const ENGINE_SHA = 'bd8f85e82ac3c23a5c3f4acc3500e20e79e15a56';
+const ENGINE_SHA = '37dec28ffce997b159000a8aaf0a684251cf78a1';
 
 describe(`LaminarDB DDL fixtures at ${ENGINE_SHA}`, () => {
   it('builds current source grammar and escapes option literals', () => {
@@ -55,6 +56,27 @@ EMIT EVERY INTERVAL '30' SECOND
 WITH ('retain_history' = '64mb');`);
   });
 
+  it('builds materialized-view retention and freshness options', () => {
+    expect(buildRelationSql({
+      kind: 'mv', name: 'minute_volume', selectSql: 'SELECT symbol, qty FROM trades',
+      viewRetention: '6 hours', viewFreshness: '10 seconds',
+    })).toBe(`CREATE MATERIALIZED VIEW minute_volume AS
+SELECT symbol, qty FROM trades
+WITH (retention = '6 hours', freshness = '10 seconds');`);
+    expect(buildRelationSql({ kind: 'mv', name: 'v', selectSql: 'SELECT 1', viewRetention: ' ' }))
+      .toBe('CREATE MATERIALIZED VIEW v AS\nSELECT 1;');
+
+    for (const accepted of ['', '1 hour', '30 MINUTES', '10000 rows', '1 row', 'UNBOUNDED', '90', '500 ms']) {
+      expect(validateViewRetention(accepted)).toBeNull();
+    }
+    for (const rejected of ['0 rows', '0 seconds', '1 fortnight', 'forever', '1 hour later']) {
+      expect(validateViewRetention(rejected)).toMatch(/must be an interval/);
+    }
+    expect(validateViewFreshness('500 milliseconds')).toBeNull();
+    expect(validateViewFreshness('10 rows')).toMatch(/nonzero interval/);
+    expect(validateViewFreshness('0 seconds')).toMatch(/nonzero interval/);
+  });
+
   it('covers every current EmitClause variant and accepts valid laminar-prefixed plain names', () => {
     expect(EMIT_OPTIONS.map((option) => option.value)).toEqual([
       '', 'EMIT ON UPDATE', 'EMIT CHANGES', 'EMIT FINAL', 'EMIT AFTER WATERMARK',
@@ -97,7 +119,7 @@ FROM "postgres-cdc" (
     expect(isNativeProtocol({ ...NATIVE, metadata_formats: ['AVRO'] })).toBe(false);
     expect(isNativeProtocol({ ...NATIVE, discovery: 'built_in' })).toBe(true);
     expect(isNativeProtocol(null)).toBe(false);
-    // Shapes reported by a live 0.32 server's /api/v1/connectors.
+    // Shapes reported by live 0.32 and 0.45 servers' /api/v1/connectors (unchanged).
     const kafka = { ...NATIVE, metadata_formats: ['avro'], built_in_formats: ['raw', 'bytes'] };
     const nats = { ...NATIVE, discovery: 'explicit' as const, built_in_formats: ['raw', 'bytes'] };
     const files = { ...NATIVE, metadata_formats: ['parquet', 'arrow_ipc', 'arrow'], built_in_formats: ['text', 'txt'], bounded_sampling: true };
@@ -113,8 +135,38 @@ FROM "postgres-cdc" (
     expect(sourceColumnPolicy('files', files, 'CSV')).toBe('sampling');
     expect(sourceColumnPolicy('custom', null)).toBe('unknown');
     expect(sourceFormatOptions(files)).toEqual(['', 'JSON', 'CSV', 'RAW', 'DEBEZIUM', 'AVRO', 'PARQUET', 'ARROW_IPC', 'ARROW', 'TEXT', 'TXT']);
+    // RabbitMQ/IBM MQ sources: SchemaCapabilities::declared(false) plus raw/bytes (and fpml with that feature).
+    const rabbitmq = { ...NATIVE, discovery: 'explicit' as const, built_in_formats: ['raw', 'bytes', 'fpml'] };
+    expect(sourceFormatOptions(rabbitmq, 'rabbitmq')).toEqual(['', 'JSON', 'CSV', 'RAW', 'BYTES', 'FPML']);
+    expect(sourceColumnPolicy('rabbitmq', rabbitmq, 'FPML')).toBe('optional');
+    expect(sourceColumnPolicy('rabbitmq', rabbitmq, 'JSON')).toBe('required');
+    expect(sinkFormatOptions('ibmmq')).toEqual(['', 'JSON', 'CSV', 'RAW']);
+    expect(sinkFormatOptions('kafka')).toContain('AVRO');
+    // FIX: SchemaCapabilities::declared(false); its DDL takes no FORMAT clause and declares columns.
+    const fix = { ...NATIVE, discovery: 'explicit' as const };
+    expect(isNativeProtocol(fix)).toBe(false);
+    expect(sourceColumnPolicy('fix', fix)).toBe('required');
     expect(validateKeyColumns('_id, shard')).toBeNull();
     expect(validateKeyColumns('a b')).toMatch(/comma-separated/);
+  });
+
+  it('states cluster admission per the delivery matrix instead of the retired singleton rejection', () => {
+    const text = (name: string, kind: 'source' | 'sink') => connectorNotes(name, kind).map((note) => note.text).join(' ');
+    for (const cdc of ['postgres-cdc', 'mongodb-cdc', 'delta-lake']) {
+      expect(text(cdc, 'source')).toMatch(/one node at a time/);
+      expect(text(cdc, 'source')).not.toMatch(/cluster admission rejects/);
+    }
+    expect(text('mongodb-cdc', 'source')).toMatch(/snapshot\.mode=never/);
+    expect(text('kafka', 'sink')).toMatch(/partition\.count/);
+    expect(text('kafka', 'sink')).not.toMatch(/stays at-least-once/);
+    expect(text('files', 'source')).toMatch(/splits = n/);
+    expect(text('iceberg', 'source')).toMatch(/read\.splits/);
+    expect(text('nats', 'source')).toMatch(/consumer\.mode = 'replay'/);
+    expect(text('rabbitmq', 'source')).toMatch(/one node at a time/);
+    expect(text('ibmmq', 'source')).toMatch(/queue\.manager/);
+    expect(text('fix', 'source')).toMatch(/cluster mode rejects it/);
+    expect(text('websocket', 'sink')).toMatch(/cluster mode rejects it/);
+    expect(connectorNotes('RABBITMQ', 'sink')).toHaveLength(1);
   });
 
   it('never offers runtime-owned options even when a connector advertises them', () => {
